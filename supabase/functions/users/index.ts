@@ -1216,6 +1216,92 @@ function formatLinkedAccounts(user: any) {
   };
 }
 
+function _normClient(c: string) {
+  return c?.toLowerCase() === 'myanimelist' ? 'mal' : (c || '').toLowerCase();
+}
+
+async function getLinkedUserRows(supabase: any, user: any) {
+  const rows: any[] = [user];
+  const seen = new Set<string>([user.id]);
+
+  const addRows = (arr: any[] | null | undefined) => {
+    for (const r of arr || []) {
+      if (r?.id && !seen.has(r.id)) { seen.add(r.id); rows.push(r); }
+    }
+  };
+
+  // Rows that this user links to (by linked_*_id)
+  const links: Array<{type: string; id: string}> = [];
+  if (user.linked_anilist_id) links.push({ type: 'anilist', id: String(user.linked_anilist_id) });
+  if (user.linked_mal_id) links.push({ type: 'mal', id: String(user.linked_mal_id) });
+  if (user.linked_simkl_id) links.push({ type: 'simkl', id: String(user.linked_simkl_id) });
+
+  for (const l of links) {
+    const { data } = await supabase.from('commentum_users').select('*')
+      .eq('commentum_client_type', l.type).eq('commentum_user_id', l.id).maybeSingle();
+    if (data) addRows([data]);
+    // also any row (different primary type naming) that is primary for this id
+  }
+
+  // Rows that link TO this user
+  const myType = _normClient(user.commentum_client_type);
+  const myId = String(user.commentum_user_id);
+  if (myType === 'anilist') {
+    const { data } = await supabase.from('commentum_users').select('*').eq('linked_anilist_id', myId);
+    addRows(data);
+  } else if (myType === 'mal') {
+    const { data } = await supabase.from('commentum_users').select('*').eq('linked_mal_id', myId);
+    addRows(data);
+  } else if (myType === 'simkl') {
+    const { data } = await supabase.from('commentum_users').select('*').eq('linked_simkl_id', myId);
+    addRows(data);
+  }
+
+  // Also include primary row of this user if we started from a linked match (safety)
+  const { data: primary } = await supabase.from('commentum_users').select('*')
+    .eq('commentum_client_type', myType).eq('commentum_user_id', myId).maybeSingle();
+  if (primary) addRows([primary]);
+
+  return rows;
+}
+
+async function syncLinkedCustomizations(supabase: any, user: any) {
+  const rows = await getLinkedUserRows(supabase, user);
+  if (rows.length <= 1) return user;
+
+  const uniq = (arr: any[]) => [...new Set((arr || []).filter(Boolean).map(String))];
+  const mergedUnlocked = uniq(rows.flatMap((r: any) => r.unlocked_customizations || []));
+  const mergedWishlist = uniq(rows.flatMap((r: any) => r.wishlist_customizations || []));
+
+  // pick first non-empty customization fields
+  const pick = (field: string) => {
+    for (const r of rows) { const v = r?.[field]; if (typeof v === 'string' && v.trim().length > 0) return v; }
+    return null;
+  };
+  const avatar_decoration = pick('avatar_decoration');
+  const banner_url = pick('banner_url');
+  const banner_theme = pick('banner_theme');
+  const nameplate_theme = pick('nameplate_theme');
+  const profile_effect_url = pick('profile_effect_url');
+
+  const idsToUpdate = rows.map((r: any) => r.id);
+  const updatePayload: any = {
+    unlocked_customizations: mergedUnlocked,
+    wishlist_customizations: mergedWishlist,
+    updated_at: new Date().toISOString(),
+  };
+  // only sync customization fields if any row has them (avoid wiping with nulls unnecessarily)
+  if (avatar_decoration !== null) updatePayload.avatar_decoration = avatar_decoration;
+  if (banner_url !== null) updatePayload.banner_url = banner_url;
+  if (banner_theme !== null) updatePayload.banner_theme = banner_theme;
+  if (nameplate_theme !== null) updatePayload.nameplate_theme = nameplate_theme;
+  if (profile_effect_url !== null) updatePayload.profile_effect_url = profile_effect_url;
+
+  await supabase.from('commentum_users').update(updatePayload).in('id', idsToUpdate);
+
+  return { ...user, ...updatePayload };
+}
+
 async function handleGetProfile(supabase: any, params: any) {
   const { client_type, moderator_id, verifiedUser } = params;
   const normClient = client_type.toLowerCase() === 'myanimelist' ? 'mal' : client_type.toLowerCase();
@@ -1235,6 +1321,9 @@ async function handleGetProfile(supabase: any, params: any) {
     user = created;
   }
 
+  // Merge customizations/wishlist across linked account rows so all stay in sync
+  try { user = await syncLinkedCustomizations(supabase, user); } catch (_e) { /* best effort */ }
+
   return new Response(
     JSON.stringify({
       success: true,
@@ -1248,6 +1337,7 @@ async function handleGetProfile(supabase: any, params: any) {
         banner_url: user.banner_url || null,
         banner_theme: user.banner_theme || null,
         nameplate_theme: user.nameplate_theme || null,
+        profile_effect_url: user.profile_effect_url || null,
         unlocked_customizations: user.unlocked_customizations || [],
         wishlist_customizations: user.wishlist_customizations || [],
         linked_accounts: formatLinkedAccounts(user),
@@ -1309,6 +1399,24 @@ async function handleUpdateCustomizations(supabase: any, params: any) {
     user = updated;
   }
 
+  // Sync customizations to all linked account rows
+  try {
+    const rows = await getLinkedUserRows(supabase, user);
+    const otherIds = rows.map((r: any) => r.id).filter((id: string) => id !== user.id);
+    if (otherIds.length > 0) {
+      const prop: Record<string, any> = { updated_at: new Date().toISOString() };
+      if (avatar_decoration !== undefined) prop.avatar_decoration = avatar_decoration;
+      if (banner_url !== undefined) prop.banner_url = banner_url;
+      if (banner_theme !== undefined) prop.banner_theme = banner_theme;
+      if (nameplate_theme !== undefined) prop.nameplate_theme = nameplate_theme;
+      if (profile_effect_url !== undefined) prop.profile_effect_url = profile_effect_url;
+      if (Object.keys(prop).length > 1) {
+        await supabase.from('commentum_users').update(prop).in('id', otherIds);
+      }
+      await syncLinkedCustomizations(supabase, user);
+    }
+  } catch (_e) {}
+
   return new Response(
     JSON.stringify({
       success: true,
@@ -1362,6 +1470,8 @@ async function handleUnlockCustomization(supabase: any, params: any) {
   if (isStaff) {
     const updatedUnlocked = [...unlocked, customization_id];
     await supabase.from('commentum_users').update({ unlocked_customizations: updatedUnlocked }).eq('id', user.id);
+    user.unlocked_customizations = updatedUnlocked;
+    try { await syncLinkedCustomizations(supabase, user); } catch (_e) {}
     return new Response(JSON.stringify({
       success: true,
       message: 'Unlocked for free (Staff privilege)',
@@ -1386,6 +1496,8 @@ async function handleUnlockCustomization(supabase: any, params: any) {
   if (pointsRequired === 0) {
     const updatedUnlocked = [...unlocked, customization_id];
     await supabase.from('commentum_users').update({ unlocked_customizations: updatedUnlocked }).eq('id', user.id);
+    user.unlocked_customizations = updatedUnlocked;
+    try { await syncLinkedCustomizations(supabase, user); } catch (_e) {}
     return new Response(JSON.stringify({
       success: true,
       message: 'Unlocked for free',
@@ -1427,6 +1539,8 @@ async function handleUnlockCustomization(supabase: any, params: any) {
     .from('commentum_users')
     .update({ unlocked_customizations: updatedUnlocked })
     .eq('id', user.id);
+  user.unlocked_customizations = updatedUnlocked;
+  try { await syncLinkedCustomizations(supabase, user); } catch (_e) {}
 
   return new Response(JSON.stringify({
     success: true,
@@ -1474,13 +1588,16 @@ async function handleToggleWishlist(supabase: any, params: any) {
     isWishlisted = true;
   }
   await supabase.from('commentum_users').update({ wishlist_customizations: updated }).eq('id', user.id);
+  user.wishlist_customizations = updated;
+  try { user = await syncLinkedCustomizations(supabase, user); } catch (_e) { /* best effort */ }
+  const merged = user.wishlist_customizations || updated;
 
   return new Response(JSON.stringify({
     success: true,
     message: isWishlisted ? 'Added to wishlist' : 'Removed from wishlist',
     customization_id,
     is_wishlisted: isWishlisted,
-    wishlist: updated
+    wishlist: merged
   }), {
     status: 200,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' }
@@ -1576,6 +1693,9 @@ async function handleLinkAccount(supabase: any, params: any) {
     .single();
 
   if (error) throw error;
+
+  // Merge customizations/wishlist across both rows so linked accounts share the same data
+  try { await syncLinkedCustomizations(supabase, updated); } catch (_e) {}
 
   return new Response(
     JSON.stringify({
