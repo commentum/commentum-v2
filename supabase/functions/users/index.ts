@@ -55,7 +55,7 @@ serve(async (req) => {
     const publicActions = [
       'get_user_history', 'get_role', 'search_users_public', 'get_user_info',
       'update_customizations', 'unlock_customization', 'link_account', 'unlink_account', 'get_profile',
-      'get_batch_customizations'
+      'get_batch_customizations', 'toggle_wishlist', 'get_wishlist'
     ]
 
     let moderatorRole: string
@@ -159,6 +159,17 @@ serve(async (req) => {
       case 'get_batch_customizations':
         return await handleGetBatchCustomizations(supabase, {
           client_type, target_client_type, user_ids
+        })
+
+      case 'toggle_wishlist':
+        return await handleToggleWishlist(supabase, {
+          client_type, moderator_id, verifiedUser, moderatorRole,
+          customization_id
+        })
+
+      case 'get_wishlist':
+        return await handleGetWishlist(supabase, {
+          client_type, moderator_id, verifiedUser
         })
 
       default:
@@ -1237,6 +1248,8 @@ async function handleGetProfile(supabase: any, params: any) {
         banner_url: user.banner_url || null,
         banner_theme: user.banner_theme || null,
         nameplate_theme: user.nameplate_theme || null,
+        unlocked_customizations: user.unlocked_customizations || [],
+        wishlist_customizations: user.wishlist_customizations || [],
         linked_accounts: formatLinkedAccounts(user),
       }
     }),
@@ -1421,6 +1434,76 @@ async function handleUnlockCustomization(supabase: any, params: any) {
     customization_id,
     points_spent: pointsRequired,
     remaining_points: remainingPoints
+  }), {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+  });
+}
+
+/**
+ * toggle_wishlist
+ * Add or remove a customization id from the acting user's wishlist.
+ * Wishlist membership is independent of ownership (points/unlock).
+ */
+async function handleToggleWishlist(supabase: any, params: any) {
+  const { client_type, moderator_id, customization_id } = params;
+  if (!customization_id) {
+    return new Response(JSON.stringify({ error: 'customization_id is required' }), {
+      status: 400,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    });
+  }
+
+  const normClient = client_type.toLowerCase() === 'myanimelist' ? 'mal' : client_type.toLowerCase();
+  let user = await findUnifiedUser(supabase, normClient, moderator_id);
+  if (!user) {
+    return new Response(JSON.stringify({ error: 'User not found' }), {
+      status: 404,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    });
+  }
+
+  const wishlist: string[] = user.wishlist_customizations || [];
+  let updated: string[];
+  let isWishlisted: boolean;
+  if (wishlist.includes(customization_id)) {
+    updated = wishlist.filter(id => id !== customization_id);
+    isWishlisted = false;
+  } else {
+    updated = [...wishlist, customization_id];
+    isWishlisted = true;
+  }
+  await supabase.from('commentum_users').update({ wishlist_customizations: updated }).eq('id', user.id);
+
+  return new Response(JSON.stringify({
+    success: true,
+    message: isWishlisted ? 'Added to wishlist' : 'Removed from wishlist',
+    customization_id,
+    is_wishlisted: isWishlisted,
+    wishlist: updated
+  }), {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+  });
+}
+
+/**
+ * get_wishlist
+ * Returns the acting user's wishlist (list of customization ids).
+ */
+async function handleGetWishlist(supabase: any, params: any) {
+  const { client_type, moderator_id } = params;
+  const normClient = client_type.toLowerCase() === 'myanimelist' ? 'mal' : client_type.toLowerCase();
+  let user = await findUnifiedUser(supabase, normClient, moderator_id);
+  if (!user) {
+    return new Response(JSON.stringify({ error: 'User not found' }), {
+      status: 404,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    });
+  }
+  return new Response(JSON.stringify({
+    success: true,
+    wishlist: user.wishlist_customizations || []
   }), {
     status: 200,
     headers: { ...corsHeaders, 'Content-Type': 'application/json' }
