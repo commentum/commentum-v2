@@ -22,8 +22,9 @@ https://anymex.duckdns.org/functions/v1
    - [Theme Bundles (Apply All at Once)](#e-theme-bundles-apply-all-at-once)
 4. [Unlocking Items (`POST /users` -> `unlock_customization`)](#3-unlocking-items-post-users)
 5. [Equipping Customizations (`POST /users` -> `update_customizations`)](#4-equipping-customizations-post-users)
-6. [Leaderboard & Comment Batch RPCs](#5-leaderboard--comment-batch-rpcs)
-7. [Caching & Performance](#6-caching--performance)
+6. [Wishlist (`POST /users` -> `toggle_wishlist` / `get_wishlist`)](#5-wishlist-post-users--toggle_wishlist--get_wishlist)
+7. [Leaderboard & Comment Batch RPCs](#6-leaderboard--comment-batch-rpcs)
+8. [Caching & Performance](#7-caching--performance)
 
 ---
 
@@ -339,7 +340,67 @@ Content-Type: application/json
 
 ---
 
-## 5. Leaderboard & Comment Batch RPCs
+## 5. Wishlist (`POST /users`)
+
+Actions: `toggle_wishlist`, `get_wishlist`
+
+Manages the acting user's wishlist of customization ids (favorites). Wishlist membership is independent of ownership (points/unlock). Stored in `commentum_users.wishlist_customizations` (TEXT[]), mirroring `unlocked_customizations`.
+
+### toggle_wishlist
+Adds or removes a customization id from the acting user's wishlist.
+
+### Request
+```http
+POST /functions/v1/users
+Content-Type: application/json
+```
+```json
+{
+  "action": "toggle_wishlist",
+  "client_type": "anilist",
+  "access_token": "user_oauth_token",
+  "customization_id": "a_47202ff223e839a2ecf14a8b0f3ce7a1.png"
+}
+```
+
+### Response
+```json
+{
+  "success": true,
+  "message": "Added to wishlist",
+  "customization_id": "a_47202ff223e839a2ecf14a8b0f3ce7a1.png",
+  "is_wishlisted": true,
+  "wishlist": ["a_47202ff223e839a2ecf14a8b0f3ce7a1.png"]
+}
+```
+
+### get_wishlist
+Returns the acting user's wishlist (list of customization ids).
+
+### Request
+```http
+POST /functions/v1/users
+Content-Type: application/json
+```
+```json
+{
+  "action": "get_wishlist",
+  "client_type": "anilist",
+  "access_token": "user_oauth_token"
+}
+```
+
+### Response
+```json
+{
+  "success": true,
+  "wishlist": ["a_47202ff223e839a2ecf14a8b0f3ce7a1.png"]
+}
+```
+
+---
+
+## 6. Leaderboard & Comment Batch RPCs
 
 ### A. Leaderboard Customizations (`get_points_leaderboard`)
 The points leaderboard query automatically includes equipped cosmetics:
@@ -377,7 +438,7 @@ SELECT * FROM get_batch_user_customizations(ARRAY['123', '456'], 'anilist');
 
 ---
 
-## 6. Caching & Performance
+## 7. Caching & Performance
 
 The `GET /customizations` endpoint sets HTTP cache headers:
 ```http
