@@ -380,6 +380,11 @@ function isBlankContent(content: unknown): boolean {
   return typeof content !== 'string' || BLANK_CONTENT_RE.test(content)
 }
 
+const isSpoilerTagValue = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(isSpoilerTagValue)
+  return typeof value === 'string' && value.toLowerCase().includes('spoiler')
+}
+
 const normalizeForCompare = (c: string) => c.replace(/\s+/g, ' ').trim().toLowerCase()
 
 function tooManyRequests(message: string, retryAfterSec: number) {
@@ -807,7 +812,7 @@ async function handleCreateComment(supabase: any, params: any) {
 
         // Dantotsu marks spoilers with ||text|| (their clients render it as
         // tap-to-reveal) — wrap so our spoiler-tagged comments stay gated there.
-        const danContent = typeof tag === 'string' && tag.trim().toLowerCase() === 'spoiler'
+        const danContent = isSpoilerTagValue(tag)
           ? `||${content}||`
           : content
 
@@ -994,7 +999,7 @@ async function handleEditComment(supabase: any, params: any) {
             let danContent = content
             try {
               const storedTags = comment.tags ? JSON.parse(comment.tags) : []
-              if (Array.isArray(storedTags) && storedTags.some((t: any) => String(t).toLowerCase() === 'spoiler')) {
+              if (isSpoilerTagValue(storedTags)) {
                 danContent = `||${content}||`
               }
             } catch (_) { /* keep raw content */ }
