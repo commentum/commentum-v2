@@ -1302,6 +1302,18 @@ async function syncLinkedCustomizations(supabase: any, user: any) {
   return { ...user, ...updatePayload };
 }
 
+async function applyWishlistToLinked(supabase: any, user: any, wishlist: string[]) {
+  const rows = await getLinkedUserRows(supabase, user);
+  const ids = [...new Set(rows.map((r: any) => r.id))];
+  if (ids.length > 0) {
+    await supabase.from('commentum_users').update({
+      wishlist_customizations: wishlist,
+      updated_at: new Date().toISOString()
+    }).in('id', ids);
+  }
+  return { ...user, wishlist_customizations: wishlist };
+}
+
 async function handleGetProfile(supabase: any, params: any) {
   const { client_type, moderator_id, verifiedUser } = params;
   const normClient = client_type.toLowerCase() === 'myanimelist' ? 'mal' : client_type.toLowerCase();
@@ -1589,7 +1601,7 @@ async function handleToggleWishlist(supabase: any, params: any) {
   }
   await supabase.from('commentum_users').update({ wishlist_customizations: updated }).eq('id', user.id);
   user.wishlist_customizations = updated;
-  try { user = await syncLinkedCustomizations(supabase, user); } catch (_e) { /* best effort */ }
+  try { user = await applyWishlistToLinked(supabase, user, updated); } catch (_e) { /* best effort */ }
   const merged = user.wishlist_customizations || updated;
 
   return new Response(JSON.stringify({
