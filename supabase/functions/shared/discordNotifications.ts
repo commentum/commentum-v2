@@ -1,6 +1,21 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7/denonext/supabase-js.mjs'
 import { getLanguageName } from './translate.ts'
 
+function normalizeNotificationTag(raw: any): string {
+  if (raw === undefined || raw === null) return ''
+  if (Array.isArray(raw)) return raw.filter(Boolean).map(String).join(', ')
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) return parsed.filter(Boolean).map(String).join(', ')
+      if (typeof parsed === 'string' || typeof parsed === 'number') return String(parsed)
+    } catch (_) { /* plain string tag */ }
+    return raw.trim()
+  }
+  if (typeof raw === 'number') return String(raw)
+  return ''
+}
+
 export interface DiscordNotificationData {
   type: 'comment_created' | 'comment_updated' | 'comment_deleted' | 'user_banned' | 'user_warned' | 'user_unwarned' | 'comment_pinned' | 'comment_unpinned' | 'comment_locked' | 'report_filed' | 'report_resolved' | 'report_dismissed' |
         'user_muted' | 'user_unmuted' | 'user_shadow_banned' | 'user_unshadow_banned' | 'comment_unlocked' | 'moderation_action' | 'config_updated' | 'system_enabled' | 'system_disabled' | 'user_unbanned' | 'bulk_action' | 'vote_cast' | 'vote_removed' | 'announcement_published';
@@ -32,6 +47,7 @@ export interface DiscordNotificationData {
     notes?: string;
     translated_content?: string;
     original_language?: string;
+    tag?: string | number | string[] | null;
   };
   user?: {
     id: string;
@@ -462,10 +478,10 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
     // data from the database so Discord messages never show "Unknown".
     try {
       // 1. Direct comment enrichment: fetch comment details if missing content or media
-      if (data.comment?.id && (!data.comment.content || !data.comment.username || !data.comment.media_title)) {
+      if (data.comment?.id && (!data.comment.content || !data.comment.username || !data.comment.media_title || data.comment.tag === undefined)) {
         const { data: c } = await supabase
           .from('comments')
-          .select('id, user_id, username, content, media_id, media_type, media_title, client_type, user_avatar')
+          .select('id, user_id, username, content, media_id, media_type, media_title, client_type, user_avatar, tags')
           .eq('id', data.comment.id)
           .single()
 
@@ -477,6 +493,7 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
           data.comment.media_type = data.comment.media_type || c.media_type
           data.comment.media_title = data.comment.media_title || c.media_title
           data.comment.user_avatar = data.comment.user_avatar || c.user_avatar
+          if (data.comment.tag === undefined) data.comment.tag = c.tags
         }
       }
 
@@ -504,7 +521,7 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
           if (needsCommentEnrichment && eu.commentum_user_last_comment_id) {
             const { data: lastComment } = await supabase
               .from('comments')
-              .select('id, content, media_id, media_type, media_title, client_type, username, user_id, user_avatar')
+              .select('id, content, media_id, media_type, media_title, client_type, username, user_id, user_avatar, tags')
               .eq('id', eu.commentum_user_last_comment_id)
               .single()
 
@@ -519,6 +536,7 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
                 media_id: lastComment.media_id,
                 media_type: lastComment.media_type,
                 media_title: lastComment.media_title,
+                tag: lastComment.tags,
               }
             }
           }
@@ -787,6 +805,10 @@ function buildNotificationContent(data: DiscordNotificationData): ContainerCompo
   const commentContent = data.comment?.content || ''
   const translatedContent = data.comment?.translated_content || null
   const originalLanguage = data.comment?.original_language || null
+  const tagLine = (() => {
+    const tag = normalizeNotificationTag(data.comment?.tag)
+    return tag ? `Tag: \`${tag}\`\n` : ''
+  })()
 
   // ── helpers ──────────────────────────────────────────────────────────────
   // Block section with a divider above it (MUST be defined before translationBlock)
@@ -850,7 +872,7 @@ function buildNotificationContent(data: DiscordNotificationData): ContainerCompo
 
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Content (${getLanguageName(originalLanguage)})` : 'Content', commentContent)}${translationBlock}`
       break
@@ -861,7 +883,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Content (${getLanguag
 
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Updated Content (${getLanguageName(originalLanguage)})` : 'Updated Content', commentContent)}${translationBlock}`
       break
@@ -879,7 +901,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Updated Content (${ge
 Actor: ${moderatorName}  \`${moderatorId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Deleted Content (${getLanguageName(originalLanguage)})` : 'Deleted Content', safeDeletedContent)}${delTranslationBlock}
 
@@ -894,7 +916,7 @@ ${section('Reason', reason || 'No reason specified')}`
 Actor: ${moderatorName}  \`${moderatorId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -906,7 +928,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Actor: ${moderatorName}  \`${moderatorId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -918,7 +940,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Actor: ${moderatorName}  \`${moderatorId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -930,7 +952,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Actor: ${moderatorName}  \`${moderatorId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -946,7 +968,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Reporter: ${reporterName}  \`${reporterId}\`
 Reported: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Reported Comment (${getLanguageName(originalLanguage)})` : 'Reported Comment', commentContent)}${translationBlock}
 
@@ -960,7 +982,7 @@ ${section('Report Reason', reportReason)}${notes ? `\n\n${section('Notes', notes
 Actor: ${moderatorName}  \`${moderatorId}\`
 Reported: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -972,7 +994,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Actor: ${moderatorName}  \`${moderatorId}\`
 Reported: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
@@ -996,7 +1018,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Actor: ${moderatorName}  \`${moderatorId}\`
 User: ${authorName}  \`${authorId}\`
 Comment ID: \`${warnCommentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${warnMediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${warnMediaLine}
 
 ${section('Comment', warnCommentContent)}
 
@@ -1097,7 +1119,7 @@ ${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''
 Voter: ${voterName}  \`${voterId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-Vote: ${voteType}
+${tagLine}Vote: ${voteType}
 ${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
@@ -1110,7 +1132,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
 Voter: ${voterName}  \`${voterId}\`
 Author: ${authorName}  \`${authorId}\`
 Comment ID: \`${commentId}\`
-${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
+${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
 ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguageName(originalLanguage)})` : 'Comment', commentContent)}${translationBlock}`
       break
