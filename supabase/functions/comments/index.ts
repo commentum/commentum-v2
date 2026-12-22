@@ -810,11 +810,13 @@ async function handleCreateComment(supabase: any, params: any) {
           return // finally{} below sends the notification
         }
 
+        const englishContent = translation.translatedContent || content
+
         // Dantotsu marks spoilers with ||text|| (their clients render it as
         // tap-to-reveal) — wrap so our spoiler-tagged comments stay gated there.
         const danContent = isSpoilerTagValue(tag)
-          ? `||${content}||`
-          : content
+          ? `||${englishContent}||`
+          : englishContent
 
         const danCommentId = await danPostComment({
           authToken: auth.authToken,
