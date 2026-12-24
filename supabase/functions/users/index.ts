@@ -1659,6 +1659,86 @@ async function handleGetWishlist(supabase: any, params: any) {
   });
 }
 
+/**
+ * Walk the transitive unified set of a user via all linked_*_id columns.
+ */
+async function getUnifiedSetRows(supabase: any, seed: any): Promise<any[]> {
+  const linkedIdCols = Object.values(linkedClientColumns).map((c) => c.id)
+  const rows: any[] = [seed]
+  const seen = new Set<string>([String(seed.id)])
+  const queue: any[] = [seed]
+  const add = (arr: any[] | null | undefined) => {
+    for (const r of arr || []) {
+      if (r?.id && !seen.has(String(r.id))) {
+        seen.add(String(r.id))
+        rows.push(r)
+        queue.push(r)
+      }
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    const ids = new Set<string>()
+    for (const col of linkedIdCols) {
+      const v = cur?.[col]
+      if (v) ids.add(String(v))
+    }
+    const idList = Array.from(ids)
+    if (idList.length > 0) {
+      const conds = idList.flatMap((id) => linkedIdCols.map((col) => `${col}.eq.${id}`))
+      const { data: byLinked } = await supabase.from('commentum_users').select('*').or(conds.join(','))
+      add(byLinked)
+      const { data: byPrimary } = await supabase.from('commentum_users').select('*').in('commentum_user_id', idList)
+      add(byPrimary)
+    }
+    const selfId = String(cur.commentum_user_id || '')
+    if (selfId) {
+      const conds = linkedIdCols.map((col) => `${col}.eq.${selfId}`)
+      const { data: linkingToSelf } = await supabase.from('commentum_users').select('*').or(conds.join(','))
+      add(linkingToSelf)
+    }
+  }
+  return rows
+}
+
+function mergeLinkedAccounts(rows: any[]): Record<string, { id: string; username: string | null }> {
+  const out: Record<string, { id: string; username: string | null }> = {}
+  for (const r of rows) {
+    const provider = normalizeClientType(r.commentum_client_type || '')
+    if (provider && linkedClientColumns[provider] && !out[provider]) {
+      out[provider] = { id: String(r.commentum_user_id), username: r.commentum_username ?? null }
+    }
+  }
+  for (const r of rows) {
+    for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+      const linkedId = r[cols.id]
+      if (linkedId && !out[provider]) {
+        out[provider] = { id: String(linkedId), username: r[cols.username] ?? null }
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Propagate the merged linked_* columns to EVERY row in the unified set so
+ * any row can answer "which accounts are linked?" without a reverse scan.
+ */
+async function syncLinkedColumnsToUnifiedSet(supabase: any, seed: any, clearProvider?: string): Promise<any> {
+  const rows = await getUnifiedSetRows(supabase, seed)
+  const merged = mergeLinkedAccounts(rows)
+  if (clearProvider) delete merged[clearProvider]
+  const updateFields: Record<string, any> = { updated_at: new Date().toISOString() }
+  for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+    const acc = merged[provider]
+    updateFields[cols.id] = acc ? acc.id : null
+    updateFields[cols.username] = acc ? acc.username : null
+  }
+  const ids = rows.map((r) => r.id)
+  await supabase.from('commentum_users').update(updateFields).in('id', ids)
+  return { ...seed, ...updateFields }
+}
+
 async function handleLinkAccount(supabase: any, params: any) {
   const { client_type, moderator_id, verifiedUser, target_client_type, target_access_token, target_discord_id, target_discord_username } = params;
   if (!target_client_type || !target_access_token) {
@@ -1767,6 +1847,9 @@ async function handleLinkAccount(supabase: any, params: any) {
 
   if (error) throw error;
 
+  // Propagate the merged linked_* columns to all rows of the unified set
+  try { updated = await syncLinkedColumnsToUnifiedSet(supabase, updated); } catch (_e) {}
+
   // Merge customizations/wishlist across both rows so linked accounts share the same data
   try { await syncLinkedCustomizations(supabase, updated); } catch (_e) {}
 
@@ -1822,6 +1905,9 @@ async function handleUnlinkAccount(supabase: any, params: any) {
     .single();
 
   if (error) throw error;
+
+  // Clear the provider on every row of the unified set
+  try { updated = await syncLinkedColumnsToUnifiedSet(supabase, updated, normUnlink); } catch (_e) {}
 
   return new Response(
     JSON.stringify({
