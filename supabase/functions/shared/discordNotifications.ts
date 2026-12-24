@@ -546,10 +546,11 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
           }
         }
       }
-      // Resolve the author's unified commentum_users row (primary or any linked
-      // provider) so notifications can show role, linked accounts and the
-      // Discord mention. Each service has its own user id, so this walks the
-      // linked_*_id columns instead of assuming a shared user id.
+      // Resolve the author's unified commentum_users rows (primary or any
+      // linked provider). Each service has its own user id, so this walks the
+      // linked_*_id columns instead of assuming a shared user id. Multiple
+      // rows can match (the primary row plus rows linking to its id), so merge
+      // linked accounts and take the highest role across ALL of them.
       const authorId = String(data.comment?.user_id || data.user?.id || '')
       const authorClient = normalizeClientType(data.comment?.client_type || data.media?.client_type || '')
       if (authorId) {
@@ -566,52 +567,77 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
         for (const cols of Object.values(linkedClientColumns)) {
           conditions.push(`${cols.id}.eq.${authorId}`)
         }
-        const { data: unified } = await supabase
+        const { data: unifiedRows } = await supabase
           .from('commentum_users')
           .select(unifiedSelect)
           .or(conditions.join(','))
-          .limit(1)
-          .maybeSingle()
 
         const authorIdentity: {
           role?: string;
           discord_id?: string;
           linked_accounts?: Record<string, { id: string; username: string | null }>;
         } = {}
+        const rows = Array.isArray(unifiedRows) ? unifiedRows : (unifiedRows ? [unifiedRows] : [])
+        // Prefer the direct primary row for status/username fields
+        const primary = rows.find((r) =>
+          normalizeClientType(r.commentum_client_type || '') === authorClient &&
+          String(r.commentum_user_id) === authorId) || rows[0]
 
-        if (unified) {
-          authorIdentity.role = unified.commentum_user_role || undefined
+        const ROLE_RANK: Record<string, number> = {
+          user: 0, moderator: 1, admin: 2, super_admin: 3, app_owner: 4, owner: 5,
+        }
+        let bestRole = ''
+        for (const r of rows) {
+          const role = String(r.commentum_user_role || 'user').toLowerCase()
+          if ((ROLE_RANK[role] ?? 0) > (ROLE_RANK[bestRole] ?? 0)) bestRole = role
+        }
+        authorIdentity.role = bestRole || undefined
+
+        if (primary) {
           // Status fields feed the existing moderation buttons when data.user
           // refers to the author (not the voter/reporter).
           if (data.user?.id === authorId) {
-            data.user.username = data.user.username || unified.commentum_username || undefined
-            data.user.avatar = data.user.avatar || unified.commentum_user_avatar || undefined
-            data.user.notes = data.user.notes || unified.commentum_user_notes || undefined
-            if (data.user.banned === undefined && unified.commentum_user_banned !== undefined) {
-              data.user.banned = unified.commentum_user_banned
+            data.user.username = data.user.username || primary.commentum_username || undefined
+            data.user.avatar = data.user.avatar || primary.commentum_user_avatar || undefined
+            data.user.notes = data.user.notes || primary.commentum_user_notes || undefined
+            if (data.user.banned === undefined && primary.commentum_user_banned !== undefined) {
+              data.user.banned = primary.commentum_user_banned
             }
-            if (data.user.muted_until === undefined && unified.commentum_user_muted_until !== undefined) {
-              data.user.muted_until = unified.commentum_user_muted_until
+            if (data.user.muted_until === undefined && primary.commentum_user_muted_until !== undefined) {
+              data.user.muted_until = primary.commentum_user_muted_until
             }
-            if (data.user.warnings === undefined && unified.commentum_user_warnings !== undefined) {
-              data.user.warnings = unified.commentum_user_warnings
+            if (data.user.warnings === undefined && primary.commentum_user_warnings !== undefined) {
+              data.user.warnings = primary.commentum_user_warnings
             }
           }
+        }
 
-          const linkedAccounts: Record<string, { id: string; username: string | null }> = {}
+        const linkedAccounts: Record<string, { id: string; username: string | null }> = {}
+        // 1. Each matched row's own primary identity
+        for (const r of rows) {
+          const provider = normalizeClientType(r.commentum_client_type || '')
+          if (provider && linkedClientColumns[provider] && !linkedAccounts[provider]) {
+            linkedAccounts[provider] = {
+              id: String(r.commentum_user_id),
+              username: r.commentum_username ?? null,
+            }
+          }
+        }
+        // 2. Explicit linked_* columns across all matched rows (primary first)
+        for (const r of [primary, ...rows].filter(Boolean)) {
           for (const [provider, cols] of Object.entries(linkedClientColumns)) {
-            const linkedId = unified[cols.id]
-            if (linkedId) {
+            const linkedId = r[cols.id]
+            if (linkedId && !linkedAccounts[provider]) {
               linkedAccounts[provider] = {
                 id: String(linkedId),
-                username: unified[cols.username] ?? null,
+                username: r[cols.username] ?? null,
               }
             }
           }
-          if (Object.keys(linkedAccounts).length > 0) {
-            authorIdentity.linked_accounts = linkedAccounts
-            authorIdentity.discord_id = linkedAccounts.discord?.id
-          }
+        }
+        if (Object.keys(linkedAccounts).length > 0) {
+          authorIdentity.linked_accounts = linkedAccounts
+          authorIdentity.discord_id = linkedAccounts.discord?.id
         }
 
         // Fall back to bot registration (discord_users) if no linked Discord id
