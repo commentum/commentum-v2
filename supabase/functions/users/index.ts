@@ -1705,13 +1705,31 @@ async function handleLinkAccount(supabase: any, params: any) {
   // Commentum account. The primary token has already been verified above.
   if (!targetVerified && normTarget === 'discord' && target_discord_id) {
     const discordId = String(target_discord_id);
-    const { data: existing } = await supabase
+    // Each service can have its own commentum_users row for the same
+    // unified person. Only reject if the existing owner belongs to a
+    // DIFFERENT unified set (no shared primary or linked id).
+    const linkedIdCols = Object.values(linkedClientColumns).map((c) => c.id)
+    const { data: existingRows } = await supabase
       .from('commentum_users')
-      .select('id')
+      .select(`id, commentum_user_id, ${linkedIdCols.join(', ')}`)
       .eq('linked_discord_id', discordId)
       .neq('id', user.id)
-      .limit(1)
-    if (existing && existing.length > 0) {
+    const unifiedIds = (row: any): Set<string> => {
+      const ids = new Set<string>([String(row.commentum_user_id)])
+      for (const col of linkedIdCols) {
+        const v = row?.[col]
+        if (v) ids.add(String(v))
+      }
+      return ids
+    }
+    const myIds = unifiedIds(user)
+    const foreignOwner = (existingRows || []).find((r: any) => {
+      for (const id of unifiedIds(r)) {
+        if (myIds.has(id)) return false // same unified person
+      }
+      return true
+    })
+    if (foreignOwner) {
       return new Response(
         JSON.stringify({ error: 'This Discord account is already linked to another user' }),
         { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
