@@ -275,6 +275,46 @@ async function verifyKitsuToken(accessToken: string): Promise<VerifiedUser | nul
   }
 }
 
+/**
+ * Verify Discord user token (full session token from AnymeX's WebView login).
+ * Discord accepts both `Bearer <token>` and the raw token in Authorization.
+ */
+export async function verifyDiscordToken(accessToken: string): Promise<VerifiedUser | null> {
+  const fetchProfile = async (auth: string) => {
+    const res = await fetch('https://discord.com/api/v10/users/@me', {
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+    });
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error('Discord token verification failed:', res.status, errorText);
+      return null;
+    }
+    return await res.json();
+  };
+
+  try {
+    let data: any = await fetchProfile(`Bearer ${accessToken}`);
+    if (!data) data = await fetchProfile(accessToken);
+    if (!data?.id) {
+      console.error('Discord: No user data in response');
+      return null;
+    }
+
+    const username = String(data.global_name || data.username || '');
+    return {
+      provider_user_id: String(data.id),
+      username: username || `discord_${data.id}`,
+      avatar_url: data.avatar
+        ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png?size=256`
+        : undefined,
+      provider: 'discord',
+    };
+  } catch (error) {
+    console.error('Discord verification error:', error);
+    return null;
+  }
+}
+
 // Provider verification functions mapping
 const providerVerifiers: Record<string, (token: string) => Promise<VerifiedUser | null>> = {
   mal: verifyMalToken,
@@ -285,6 +325,26 @@ const providerVerifiers: Record<string, (token: string) => Promise<VerifiedUser 
   mangaupdates: verifyMangaUpdatesToken,
   kitsu: verifyKitsuToken,
 };
+
+// Linked account providers: the 7 comment client types plus Discord
+// (linked identity only — Discord has no commentum media id space).
+const linkedProviderVerifiers: Record<string, (token: string) => Promise<VerifiedUser | null>> = {
+  ...providerVerifiers,
+  discord: verifyDiscordToken,
+};
+
+export async function verifyLinkedProviderToken(
+  clientType: string,
+  accessToken: string
+): Promise<VerifiedUser | null> {
+  const normalizedType = normalizeClientType(clientType);
+  const verifier = linkedProviderVerifiers[normalizedType];
+  if (!verifier) {
+    console.error(`Unknown linked provider: ${clientType}`);
+    return null;
+  }
+  return await verifier(accessToken);
+}
 
 // linked_*_id / linked_*_username column names per provider. Every lookup that
 // walks a user's linked accounts should iterate this instead of hardcoding
@@ -297,6 +357,7 @@ export const linkedClientColumns: Record<string, { id: string; username: string 
   mangabaka: { id: 'linked_mangabaka_id', username: 'linked_mangabaka_username' },
   mangaupdates: { id: 'linked_mangaupdates_id', username: 'linked_mangaupdates_username' },
   kitsu: { id: 'linked_kitsu_id', username: 'linked_kitsu_username' },
+  discord: { id: 'linked_discord_id', username: 'linked_discord_username' },
 };
 
 // Alternate spellings clients may send for the same provider.

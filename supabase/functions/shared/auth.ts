@@ -1,5 +1,5 @@
 // Authentication utilities for admin/moderator verification
-import { verifyClientToken, VerifiedUser } from './clientAuth.ts'
+import { verifyClientToken, linkedClientColumns, VerifiedUser } from './clientAuth.ts'
 import { getConfigs } from './configCache.ts'
 
 // Check if user has admin/moderator role based on user_id only
@@ -69,12 +69,12 @@ export async function getUserRole(supabase: any, userId: string) {
     //    linked_*_id columns of the master rows.
     const masterRows = await supabase
       .from('commentum_users')
-      .select('linked_anilist_id, linked_mal_id, linked_simkl_id, linked_trakt_id, linked_mangabaka_id, linked_mangaupdates_id, linked_kitsu_id')
+      .select(Object.values(linkedClientColumns).map((c) => c.id).join(', '))
       .eq('commentum_user_id', userIdStr)
 
     const ids = new Set<string>([userIdStr])
     for (const r of (masterRows || [])) {
-      for (const k of ['linked_anilist_id', 'linked_mal_id', 'linked_simkl_id', 'linked_trakt_id', 'linked_mangabaka_id', 'linked_mangaupdates_id', 'linked_kitsu_id']) {
+      for (const k of Object.values(linkedClientColumns).map((c) => c.id)) {
         const v = r?.[k]
         if (v) ids.add(String(v))
       }

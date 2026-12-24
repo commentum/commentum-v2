@@ -1,7 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7/denonext/supabase-js.mjs'
 import { verifyAdminAccess, getUserRole, canModerate, getDisplayRole } from '../shared/auth.ts'
-import { verifyClientToken, linkedClientColumns, normalizeClientType } from '../shared/clientAuth.ts'
+import { verifyClientToken, verifyLinkedProviderToken, linkedClientColumns, normalizeClientType } from '../shared/clientAuth.ts'
 import { getConfig } from '../shared/configCache.ts'
 import { queueDiscordNotification } from '../shared/discordNotifications.ts'
 
@@ -1186,10 +1186,10 @@ async function getUnifiedRoleIds(supabase: any, targetUserId: string): Promise<s
   try {
     const { data: masterRows } = await supabase
       .from('commentum_users')
-      .select('linked_anilist_id, linked_mal_id, linked_simkl_id, linked_trakt_id, linked_mangabaka_id, linked_mangaupdates_id, linked_kitsu_id')
+      .select(Object.values(linkedClientColumns).map((c) => c.id).join(', '))
       .eq('commentum_user_id', String(targetUserId))
     for (const r of (masterRows || [])) {
-      for (const k of ['linked_anilist_id', 'linked_mal_id', 'linked_simkl_id', 'linked_trakt_id', 'linked_mangabaka_id', 'linked_mangaupdates_id', 'linked_kitsu_id']) {
+      for (const k of Object.values(linkedClientColumns).map((c) => c.id)) {
         const v = r?.[k]
         if (v) ids.add(String(v))
       }
@@ -1678,8 +1678,8 @@ async function handleLinkAccount(supabase: any, params: any) {
     );
   }
 
-  // Verify the target token with provider
-  const targetVerified = await verifyClientToken(normTarget, target_access_token);
+  // Verify the target token with provider (includes Discord linked accounts)
+  const targetVerified = await verifyLinkedProviderToken(normTarget, target_access_token);
   if (!targetVerified) {
     return new Response(
       JSON.stringify({ error: `Invalid or expired ${target_client_type} access token` }),
