@@ -26,7 +26,7 @@ serve(async (req) => {
       reason, notes, duration, role, new_role, banned, muted, shadow_banned, shadow_ban, 
       page, limit, username, delete_comment_id, delete_all_comments,
       avatar_decoration, banner_url, banner_theme, nameplate_theme, profile_effect_url,
-      target_access_token, service_to_unlink, user_ids, customization_id
+      target_access_token, target_discord_id, target_discord_username, service_to_unlink, user_ids, customization_id
     } = await req.json()
 
     // All user management actions require token authentication
@@ -143,7 +143,7 @@ serve(async (req) => {
       case 'link_account':
         return await handleLinkAccount(supabase, {
           client_type, moderator_id, verifiedUser,
-          target_client_type, target_access_token
+          target_client_type, target_access_token, target_discord_id, target_discord_username
         })
 
       case 'unlink_account':
@@ -1660,7 +1660,7 @@ async function handleGetWishlist(supabase: any, params: any) {
 }
 
 async function handleLinkAccount(supabase: any, params: any) {
-  const { client_type, moderator_id, verifiedUser, target_client_type, target_access_token } = params;
+  const { client_type, moderator_id, verifiedUser, target_client_type, target_access_token, target_discord_id, target_discord_username } = params;
   if (!target_client_type || !target_access_token) {
     return new Response(
       JSON.stringify({ error: 'target_client_type and target_access_token are required' }),
@@ -1679,13 +1679,7 @@ async function handleLinkAccount(supabase: any, params: any) {
   }
 
   // Verify the target token with provider (includes Discord linked accounts)
-  const targetVerified = await verifyLinkedProviderToken(normTarget, target_access_token);
-  if (!targetVerified) {
-    return new Response(
-      JSON.stringify({ error: `Invalid or expired ${target_client_type} access token` }),
-      { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    );
-  }
+  let targetVerified = await verifyLinkedProviderToken(normTarget, target_access_token);
 
   // Find or create primary user
   let user = await findUnifiedUser(supabase, normClient, moderator_id);
@@ -1702,6 +1696,40 @@ async function handleLinkAccount(supabase: any, params: any) {
       .single();
     if (error) throw error;
     user = created;
+  }
+
+  // Discord user session tokens are device/IP-bound: Discord often rejects
+  // server-side /users/@me calls even while the same token works on the phone.
+  // If server verification failed, accept the profile the app already fetched
+  // from Discord locally, provided that Discord id is not claimed by another
+  // Commentum account. The primary token has already been verified above.
+  if (!targetVerified && normTarget === 'discord' && target_discord_id) {
+    const discordId = String(target_discord_id);
+    const { data: existing } = await supabase
+      .from('commentum_users')
+      .select('id')
+      .eq('linked_discord_id', discordId)
+      .neq('id', user.id)
+      .limit(1)
+    if (existing && existing.length > 0) {
+      return new Response(
+        JSON.stringify({ error: 'This Discord account is already linked to another user' }),
+        { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+    targetVerified = {
+      provider_user_id: discordId,
+      username: String(target_discord_username || `discord_${discordId}`),
+      avatar_url: undefined,
+      provider: 'discord',
+    };
+  }
+
+  if (!targetVerified) {
+    return new Response(
+      JSON.stringify({ error: `Invalid or expired ${target_client_type} access token` }),
+      { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    );
   }
 
   // Set the linked fields

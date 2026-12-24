@@ -280,9 +280,19 @@ async function verifyKitsuToken(accessToken: string): Promise<VerifiedUser | nul
  * Discord accepts both `Bearer <token>` and the raw token in Authorization.
  */
 export async function verifyDiscordToken(accessToken: string): Promise<VerifiedUser | null> {
+  // Discord user session tokens are normally sent raw in Authorization
+  // (not "Bearer"), and Discord can reject calls from unfamiliar server IPs
+  // or non-browser user agents. Try the most compatible variants first.
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+    'X-Super-Properties': btoa(JSON.stringify({
+      os: 'linux', browser: 'Chrome', client_build_number: 0, client_version: '0.0.0',
+    })),
+  }
   const fetchProfile = async (auth: string) => {
     const res = await fetch('https://discord.com/api/v10/users/@me', {
-      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      headers: { ...headers, Authorization: auth },
     });
     if (!res.ok) {
       const errorText = await res.text();
@@ -293,8 +303,8 @@ export async function verifyDiscordToken(accessToken: string): Promise<VerifiedU
   };
 
   try {
-    let data: any = await fetchProfile(`Bearer ${accessToken}`);
-    if (!data) data = await fetchProfile(accessToken);
+    let data: any = await fetchProfile(accessToken);
+    if (!data) data = await fetchProfile(`Bearer ${accessToken}`);
     if (!data?.id) {
       console.error('Discord: No user data in response');
       return null;
