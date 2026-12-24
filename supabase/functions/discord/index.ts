@@ -111,7 +111,11 @@ async function handleGlobalCommandSync(): Promise<Response> {
   const PLATFORM_CHOICES = [
     { name: 'AniList', value: 'anilist' },
     { name: 'MyAnimeList', value: 'myanimelist' },
-    { name: 'SIMKL', value: 'simkl' }
+    { name: 'SIMKL', value: 'simkl' },
+    { name: 'Trakt', value: 'trakt' },
+    { name: 'MangaBaka', value: 'mangabaka' },
+    { name: 'MangaUpdates', value: 'mangaupdates' },
+    { name: 'Kitsu', value: 'kitsu' },
   ]
 
   // Define all global slash commands
@@ -126,9 +130,7 @@ async function handleGlobalCommandSync(): Promise<Response> {
           type: 3,
           required: true,
           choices: [
-            { name: 'AniList', value: 'anilist' },
-            { name: 'MyAnimeList', value: 'myanimelist' },
-            { name: 'SIMKL', value: 'simkl' }
+            PLATFORM_CHOICES
           ]
         },
         {
@@ -453,9 +455,7 @@ async function handleGlobalCommandSync(): Promise<Response> {
           type: 3,
           required: false,
           choices: [
-            { name: 'AniList', value: 'anilist' },
-            { name: 'MyAnimeList', value: 'myanimelist' },
-            { name: 'SIMKL', value: 'simkl' }
+            PLATFORM_CHOICES
           ]
         }
       ]
@@ -491,9 +491,7 @@ async function handleGlobalCommandSync(): Promise<Response> {
           type: 3,
           required: false,
           choices: [
-            { name: 'AniList', value: 'anilist' },
-            { name: 'MyAnimeList', value: 'myanimelist' },
-            { name: 'SIMKL', value: 'simkl' }
+            PLATFORM_CHOICES
           ]
         }
       ]
@@ -515,9 +513,7 @@ async function handleGlobalCommandSync(): Promise<Response> {
           type: 3,
           required: false,
           choices: [
-            { name: 'AniList', value: 'anilist' },
-            { name: 'MyAnimeList', value: 'myanimelist' },
-            { name: 'SIMKL', value: 'simkl' }
+            PLATFORM_CHOICES
           ]
         }
       ]
@@ -590,9 +586,7 @@ async function handleGlobalCommandSync(): Promise<Response> {
           required: false,
           choices: [
             { name: 'All Platforms', value: 'all' },
-            { name: 'AniList', value: 'anilist' },
-            { name: 'MyAnimeList', value: 'myanimelist' },
-            { name: 'SIMKL', value: 'simkl' },
+            ...PLATFORM_CHOICES,
             { name: 'Other', value: 'other' }
           ]
         },

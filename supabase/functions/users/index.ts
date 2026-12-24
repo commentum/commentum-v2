@@ -1,7 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7/denonext/supabase-js.mjs'
 import { verifyAdminAccess, getUserRole, canModerate, getDisplayRole } from '../shared/auth.ts'
-import { verifyClientToken } from '../shared/clientAuth.ts'
+import { verifyClientToken, linkedClientColumns, normalizeClientType } from '../shared/clientAuth.ts'
 import { getConfig } from '../shared/configCache.ts'
 import { queueDiscordNotification } from '../shared/discordNotifications.ts'
 
@@ -298,11 +298,7 @@ async function handleGetUserInfo(supabase: any, params: any) {
       banner_url: u.banner_url || null,
       banner_theme: u.banner_theme || null,
       nameplate_theme: u.nameplate_theme || null,
-      linked_accounts: {
-        anilist: u.linked_anilist_id ? { id: u.linked_anilist_id, username: u.linked_anilist_username } : (u.commentum_client_type === 'anilist' ? { id: u.commentum_user_id, username: u.commentum_username } : null),
-        mal: u.linked_mal_id ? { id: u.linked_mal_id, username: u.linked_mal_username } : (['mal', 'myanimelist'].includes(u.commentum_client_type) ? { id: u.commentum_user_id, username: u.commentum_username } : null),
-        simkl: u.linked_simkl_id ? { id: u.linked_simkl_id, username: u.linked_simkl_username } : (u.commentum_client_type === 'simkl' ? { id: u.commentum_user_id, username: u.commentum_username } : null),
-      }
+      linked_accounts: formatLinkedAccounts(u),
     }
   })
 
@@ -1193,27 +1189,29 @@ async function findUnifiedUser(supabase: any, clientType: string, userId: string
   if (primary) return primary;
 
   // 2. Check if this account is linked to another primary record
-  let linkedQuery = supabase.from('commentum_users').select('*');
-  if (normClient === 'anilist') {
-    linkedQuery = linkedQuery.eq('linked_anilist_id', userId);
-  } else if (normClient === 'mal') {
-    linkedQuery = linkedQuery.eq('linked_mal_id', userId);
-  } else if (normClient === 'simkl') {
-    linkedQuery = linkedQuery.eq('linked_simkl_id', userId);
-  } else {
-    return null;
-  }
+  const linkCol = linkedClientColumns[normClient]?.id;
+  if (!linkCol) return null;
 
-  const { data: linked } = await linkedQuery.maybeSingle();
+  const { data: linked } = await supabase
+    .from('commentum_users')
+    .select('*')
+    .eq(linkCol, userId)
+    .maybeSingle();
   return linked;
 }
 
 function formatLinkedAccounts(user: any) {
-  return {
-    anilist: user.linked_anilist_id ? { id: user.linked_anilist_id, username: user.linked_anilist_username } : (user.commentum_client_type === 'anilist' ? { id: user.commentum_user_id, username: user.commentum_username } : null),
-    mal: user.linked_mal_id ? { id: user.linked_mal_id, username: user.linked_mal_username } : (['mal', 'myanimelist'].includes(user.commentum_client_type) ? { id: user.commentum_user_id, username: user.commentum_username } : null),
-    simkl: user.linked_simkl_id ? { id: user.linked_simkl_id, username: user.linked_simkl_username } : (user.commentum_client_type === 'simkl' ? { id: user.commentum_user_id, username: user.commentum_username } : null),
-  };
+  const out: Record<string, { id: string; username: string | null } | null> = {};
+  for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+    const linkedId = user[cols.id];
+    const isPrimary = provider === 'mal'
+      ? ['mal', 'myanimelist'].includes(user.commentum_client_type)
+      : user.commentum_client_type === provider;
+    out[provider] = linkedId
+      ? { id: linkedId, username: user[cols.username] ?? null }
+      : (isPrimary ? { id: user.commentum_user_id, username: user.commentum_username } : null);
+  }
+  return out;
 }
 
 function _normClient(c: string) {
@@ -1232,13 +1230,15 @@ async function getLinkedUserRows(supabase: any, user: any) {
 
   // Rows that this user links to (by linked_*_id)
   const links: Array<{type: string; id: string}> = [];
-  if (user.linked_anilist_id) links.push({ type: 'anilist', id: String(user.linked_anilist_id) });
-  if (user.linked_mal_id) links.push({ type: 'mal', id: String(user.linked_mal_id) });
-  if (user.linked_simkl_id) links.push({ type: 'simkl', id: String(user.linked_simkl_id) });
+  for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+    const linkedId = user[cols.id];
+    if (linkedId) links.push({ type: provider === 'mal' ? 'mal' : provider, id: String(linkedId) });
+  }
 
   for (const l of links) {
     const { data } = await supabase.from('commentum_users').select('*')
-      .eq('commentum_client_type', l.type).eq('commentum_user_id', l.id).maybeSingle();
+      .or(`commentum_client_type.eq.${l.type},commentum_client_type.eq.${l.type === 'mal' ? 'myanimelist' : l.type}`)
+      .eq('commentum_user_id', l.id).maybeSingle();
     if (data) addRows([data]);
     // also any row (different primary type naming) that is primary for this id
   }
@@ -1246,14 +1246,9 @@ async function getLinkedUserRows(supabase: any, user: any) {
   // Rows that link TO this user
   const myType = _normClient(user.commentum_client_type);
   const myId = String(user.commentum_user_id);
-  if (myType === 'anilist') {
-    const { data } = await supabase.from('commentum_users').select('*').eq('linked_anilist_id', myId);
-    addRows(data);
-  } else if (myType === 'mal') {
-    const { data } = await supabase.from('commentum_users').select('*').eq('linked_mal_id', myId);
-    addRows(data);
-  } else if (myType === 'simkl') {
-    const { data } = await supabase.from('commentum_users').select('*').eq('linked_simkl_id', myId);
+  const myLinkCol = linkedClientColumns[myType]?.id;
+  if (myLinkCol) {
+    const { data } = await supabase.from('commentum_users').select('*').eq(myLinkCol, myId);
     addRows(data);
   }
 
@@ -1686,15 +1681,10 @@ async function handleLinkAccount(supabase: any, params: any) {
 
   // Set the linked fields
   const updateFields: Record<string, any> = { updated_at: new Date().toISOString() };
-  if (normTarget === 'anilist') {
-    updateFields.linked_anilist_id = targetVerified.provider_user_id;
-    updateFields.linked_anilist_username = targetVerified.username;
-  } else if (normTarget === 'mal') {
-    updateFields.linked_mal_id = targetVerified.provider_user_id;
-    updateFields.linked_mal_username = targetVerified.username;
-  } else if (normTarget === 'simkl') {
-    updateFields.linked_simkl_id = targetVerified.provider_user_id;
-    updateFields.linked_simkl_username = targetVerified.username;
+  const targetCols = linkedClientColumns[normTarget];
+  if (targetCols) {
+    updateFields[targetCols.id] = targetVerified.provider_user_id;
+    updateFields[targetCols.username] = targetVerified.username;
   }
 
   const { data: updated, error } = await supabase
@@ -1747,15 +1737,10 @@ async function handleUnlinkAccount(supabase: any, params: any) {
   }
 
   const updateFields: Record<string, any> = { updated_at: new Date().toISOString() };
-  if (normUnlink === 'anilist') {
-    updateFields.linked_anilist_id = null;
-    updateFields.linked_anilist_username = null;
-  } else if (normUnlink === 'mal') {
-    updateFields.linked_mal_id = null;
-    updateFields.linked_mal_username = null;
-  } else if (normUnlink === 'simkl') {
-    updateFields.linked_simkl_id = null;
-    updateFields.linked_simkl_username = null;
+  const unlinkCols = linkedClientColumns[normUnlink];
+  if (unlinkCols) {
+    updateFields[unlinkCols.id] = null;
+    updateFields[unlinkCols.username] = null;
   }
 
   const { data: updated, error } = await supabase

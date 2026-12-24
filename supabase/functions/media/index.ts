@@ -56,7 +56,8 @@ serve(async (req) => {
       if (!isNaN(mid)) syncAnilistId = mid
     } else {
       const mediaType = url.searchParams.get('media_type') || url.searchParams.get('type')
-      syncAnilistId = await resolveAnilistMediaId(supabase, client_type, media_id, mediaType)
+      const mediaTitle = url.searchParams.get('media_title')
+      syncAnilistId = await resolveAnilistMediaId(supabase, client_type, media_id, mediaType, mediaTitle)
     }
 
     const syncPromise: Promise<void> = syncAnilistId
@@ -91,10 +92,12 @@ serve(async (req) => {
     let merged = false
     if (url.searchParams.get('merge') !== 'false') {
       try {
+        // media_id_map always uses the canonical 'mal' spelling
+        const mapClient = client_type === 'myanimelist' ? 'mal' : client_type
         const { data: selfMap } = await supabase
           .from('media_id_map')
           .select('map_key')
-          .eq('client_type', client_type)
+          .eq('client_type', mapClient)
           .eq('media_id', media_id)
           .maybeSingle()
         if (selfMap?.map_key) {

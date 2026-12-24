@@ -291,8 +291,12 @@ export async function handleStatsCommand(supabase: any, userRole: string) {
 
     // Platform breakdown
     const anilistUsers = discordUsers?.filter(user => user.platform_type === 'anilist').length || 0
-    const malUsers = discordUsers?.filter(user => user.platform_type === 'myanimelist').length || 0
+    const malUsers = discordUsers?.filter(user => user.platform_type === 'myanimelist' || user.platform_type === 'mal').length || 0
     const simklUsers = discordUsers?.filter(user => user.platform_type === 'simkl').length || 0
+    const traktUsers = discordUsers?.filter(user => user.platform_type === 'trakt').length || 0
+    const mangabakaUsers = discordUsers?.filter(user => user.platform_type === 'mangabaka').length || 0
+    const mangaupdatesUsers = discordUsers?.filter(user => user.platform_type === 'mangaupdates').length || 0
+    const kitsuUsers = discordUsers?.filter(user => user.platform_type === 'kitsu').length || 0
 
     // Get configured servers
     const { data: servers } = await supabase
@@ -325,6 +329,10 @@ export async function handleStatsCommand(supabase: any, userRole: string) {
       anilistUsers,
       malUsers,
       simklUsers,
+      traktUsers,
+      mangabakaUsers,
+      mangaupdatesUsers,
+      kitsuUsers,
       systemEnabled,
       votingEnabled,
       reportingEnabled,

@@ -1,4 +1,5 @@
-// Client token verification utilities for MAL, AniList, Simkl
+// Client token verification utilities for MAL, AniList, Simkl and the newer
+// services (Trakt, MangaBaka, MangaUpdates, Kitsu).
 // Verifies user access tokens with provider APIs and returns verified user info
 
 export interface VerifiedUser {
@@ -119,15 +120,204 @@ async function verifySimklToken(accessToken: string): Promise<VerifiedUser | nul
 }
 
 // Provider verification functions mapping
+// Public OAuth client ids. Trakt/MangaBaka client ids are public by design (they
+// ship inside the AnymeX APK), so the env var only overrides them.
+const ANYMEX_TRAKT_CLIENT_ID = '5SD1KGak4s6KhwUGEoRUDeyD04xgC7xPAnlMOevxK-s';
+const ANYMEX_MANGABAKA_CLIENT_ID = 'BGWEzEcjyTHJlHLpPOxcTnsFpIPvfehi';
+
+/**
+ * Verify Trakt access token (OAuth2 PKCE, `trakt-api-key` + bearer)
+ */
+async function verifyTraktToken(accessToken: string): Promise<VerifiedUser | null> {
+  try {
+    const clientId = Deno.env.get('TRAKT_CLIENT_ID') || ANYMEX_TRAKT_CLIENT_ID;
+    const res = await fetch('https://api.trakt.tv/users/settings', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'trakt-api-key': clientId,
+        'trakt-api-version': '2',
+      },
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error('Trakt token verification failed:', res.status, errorText);
+      return null;
+    }
+
+    const data = await res.json();
+    const user = data?.user;
+    if (!user) {
+      console.error('Trakt: No user data in response');
+      return null;
+    }
+
+    const username = String(user.username || user.ids?.slug || '');
+    return {
+      provider_user_id: String(user.ids?.trakt ?? user.ids?.slug ?? username),
+      username,
+      avatar_url: user.images?.avatar?.full || undefined,
+      provider: 'trakt',
+    };
+  } catch (error) {
+    console.error('Trakt verification error:', error);
+    return null;
+  }
+}
+
+/**
+ * Verify MangaBaka access token (OAuth2 PKCE, bearer)
+ */
+async function verifyMangaBakaToken(accessToken: string): Promise<VerifiedUser | null> {
+  try {
+    const res = await fetch('https://api.mangabaka.org/v1/my/profile', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error('MangaBaka token verification failed:', res.status, errorText);
+      return null;
+    }
+
+    const data = await res.json();
+    const profile = data?.data ?? data;
+    if (!profile?.id) {
+      console.error('MangaBaka: No profile data in response');
+      return null;
+    }
+
+    const username = String(profile.preferred_username || profile.nickname || '');
+    return {
+      provider_user_id: String(profile.id),
+      username: username || `mangabaka_${profile.id}`,
+      avatar_url: profile.picture || undefined,
+      provider: 'mangabaka',
+    };
+  } catch (error) {
+    console.error('MangaBaka verification error:', error);
+    return null;
+  }
+}
+
+/**
+ * Verify MangaUpdates session token (username/password login, bearer)
+ */
+async function verifyMangaUpdatesToken(accessToken: string): Promise<VerifiedUser | null> {
+  try {
+    const res = await fetch('https://api.mangaupdates.com/v1/account/profile', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'User-Agent': 'Commentum/1.0 (+https://github.com/commentum/commentum-v2)',
+      },
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error('MangaUpdates token verification failed:', res.status, errorText);
+      return null;
+    }
+
+    const data = await res.json();
+    if (!data?.user_id && !data?.username) {
+      console.error('MangaUpdates: No profile data in response');
+      return null;
+    }
+
+    const username = String(data.username || '');
+    return {
+      provider_user_id: String(data.user_id ?? username),
+      username: username || `mangaupdates_${data.user_id}`,
+      avatar_url: data.avatar?.url || undefined,
+      provider: 'mangaupdates',
+    };
+  } catch (error) {
+    console.error('MangaUpdates verification error:', error);
+    return null;
+  }
+}
+
+/**
+ * Verify Kitsu access token (OAuth password grant, bearer, JSON:API)
+ */
+async function verifyKitsuToken(accessToken: string): Promise<VerifiedUser | null> {
+  try {
+    const res = await fetch('https://kitsu.io/api/edge/users?filter[self]=true', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/vnd.api+json',
+      },
+    });
+
+    if (!res.ok) {
+      const errorText = await res.text();
+      console.error('Kitsu token verification failed:', res.status, errorText);
+      return null;
+    }
+
+    const data = await res.json();
+    const user = data?.data?.[0];
+    const attrs = user?.attributes;
+    if (!user?.id || !attrs) {
+      console.error('Kitsu: No user data in response');
+      return null;
+    }
+
+    return {
+      provider_user_id: String(user.id),
+      username: String(attrs.name || attrs.slug || `kitsu_${user.id}`),
+      avatar_url: attrs.avatar?.medium || attrs.avatar?.large || undefined,
+      provider: 'kitsu',
+    };
+  } catch (error) {
+    console.error('Kitsu verification error:', error);
+    return null;
+  }
+}
+
+// Provider verification functions mapping
 const providerVerifiers: Record<string, (token: string) => Promise<VerifiedUser | null>> = {
   mal: verifyMalToken,
   anilist: verifyAnilistToken,
   simkl: verifySimklToken,
+  trakt: verifyTraktToken,
+  mangabaka: verifyMangaBakaToken,
+  mangaupdates: verifyMangaUpdatesToken,
+  kitsu: verifyKitsuToken,
+};
+
+// linked_*_id / linked_*_username column names per provider. Every lookup that
+// walks a user's linked accounts should iterate this instead of hardcoding
+// anilist/mal/simkl.
+export const linkedClientColumns: Record<string, { id: string; username: string }> = {
+  anilist: { id: 'linked_anilist_id', username: 'linked_anilist_username' },
+  mal: { id: 'linked_mal_id', username: 'linked_mal_username' },
+  simkl: { id: 'linked_simkl_id', username: 'linked_simkl_username' },
+  trakt: { id: 'linked_trakt_id', username: 'linked_trakt_username' },
+  mangabaka: { id: 'linked_mangabaka_id', username: 'linked_mangabaka_username' },
+  mangaupdates: { id: 'linked_mangaupdates_id', username: 'linked_mangaupdates_username' },
+  kitsu: { id: 'linked_kitsu_id', username: 'linked_kitsu_username' },
+};
+
+// Alternate spellings clients may send for the same provider.
+const clientTypeAliases: Record<string, string> = {
+  myanimelist: 'mal',
 };
 
 /**
+ * Canonical spelling of a client type ('myanimelist' -> 'mal').
+ * Every lookup path in this codebase should go through this instead of
+ * re-implementing the alias inline.
+ */
+export function normalizeClientType(clientType: string): string {
+  const lower = (clientType || '').toLowerCase().trim();
+  return clientTypeAliases[lower] ?? lower;
+}
+
+/**
  * Verify client access token with the appropriate provider
- * @param clientType - The client type: 'mal', 'anilist', or 'simkl'
+ * @param clientType - The client type: 'mal', 'anilist', 'simkl', 'trakt',
+ *   'mangabaka', 'mangaupdates' or 'kitsu'
  * @param accessToken - The OAuth access token from the client
  * @returns VerifiedUser object with provider_user_id, username, avatar_url, provider
  */
@@ -136,7 +326,7 @@ export async function verifyClientToken(
   accessToken: string
 ): Promise<VerifiedUser | null> {
   // Normalize client type
-  const normalizedType = clientType.toLowerCase();
+  const normalizedType = normalizeClientType(clientType);
   
   const verifier = providerVerifiers[normalizedType];
   if (!verifier) {
@@ -158,5 +348,5 @@ export function getSupportedClientTypes(): string[] {
  * Check if a client type is supported
  */
 export function isClientTypeSupported(clientType: string): boolean {
-  return clientType.toLowerCase() in providerVerifiers;
+  return normalizeClientType(clientType) in providerVerifiers;
 }

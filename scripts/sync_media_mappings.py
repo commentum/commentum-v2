@@ -4,20 +4,24 @@ sync_media_mappings.py — build public.media_id_map seed SQL.
 
 Sources:
   ANIME: Fribb/anime-lists anime-list-mini.json (~6MB, weekly)
-         has anilist_id + mal_id + simkl_id per row.
-  MANGA: AniList GraphQL crawl (Page.media type:MANGA -> id, idMal).
-         Simkl has no manga, so manga maps anilist<->mal only.
+         has anilist_id + mal_id + simkl_id + kitsu_id per row.
+  MANGA: itsmechinmoy/dartotsu_manga_mapper manga-list-mini.json
+         (the same dataset Dartotsu's IdMapper loads) with mangabaka_id,
+         anilist_id, mal_id, mangaupdates_id and kitsu_id per row.
+         Optional: --manga crawls AniList GraphQL instead (slow, rate limited).
 
 Output: single .sql file with batched
   INSERT ... ON CONFLICT (client_type, media_id) DO UPDATE
 so re-running is idempotent and map_keys converge (they are
-deterministic: prefer mal, then anilist, then simkl).
+deterministic: first present id in mal > anilist > simkl > kitsu >
+mangabaka > mangaupdates order).
 
 Usage:
   python3 scripts/sync_media_mappings.py --out /tmp/seed.sql
       --anime              include anime mappings from Fribb (default: on)
       --no-anime           skip anime
-      --manga              include manga crawl (takes ~20 min, AniList rate limit)
+      --no-manga-dataset   skip the dartotsu_manga_mapper manga dataset
+      --manga              include AniList manga crawl (takes ~20 min)
       --manga-pages N      cap manga pages (0 = unlimited, default 0)
 """
 import json
@@ -28,6 +32,7 @@ import urllib.request
 import urllib.error
 
 FRIBB_URL = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json"
+MANGA_DATASET_URL = "https://raw.githubusercontent.com/itsmechinmoy/dartotsu_manga_mapper/main/manga-list-mini.json"
 ANILIST_API = "https://graphql.anilist.co"
 
 VALID_ID = re.compile(r"^[A-Za-z0-9_.\-:]+$")  # SQL + PostgREST safe
@@ -36,19 +41,21 @@ BATCH = 1000
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+# Every commentum client_type that can appear in media_id_map, in canonical
+# map_key preference order (same rule Dartotsu's IdMapper uses: mal first).
+CLIENT_ORDER = ["mal", "anilist", "simkl", "kitsu", "mangabaka", "mangaupdates"]
+
 
 def sql_str(v: str) -> str:
     return "'" + v.replace("'", "''") + "'"
 
 
-def build_map_key(media_type: str, mal=None, anilist=None, simkl=None):
-    """Deterministic group key: prefer mal, then anilist, then simkl."""
-    if mal is not None:
-        return f"{media_type}:mal:{mal}"
-    if anilist is not None:
-        return f"{media_type}:anilist:{anilist}"
-    if simkl is not None:
-        return f"{media_type}:simkl:{simkl}"
+def build_map_key(media_type: str, ids: dict) -> str | None:
+    """Deterministic group key: first present id in CLIENT_ORDER wins."""
+    for client in CLIENT_ORDER:
+        val = ids.get(client)
+        if val is not None and str(val).strip().isdigit():
+            return f"{media_type}:{client}:{val}"
     return None
 
 
@@ -60,17 +67,24 @@ class Mapper:
         self.rows = set()  # (client_type, media_id, map_key, media_type)
         self.conflicts = 0
 
-    def add(self, media_type: str, mal=None, anilist=None, simkl=None):
-        ids = []
-        for client, val in (("mal", mal), ("anilist", anilist), ("simkl", simkl)):
-            if val is not None and str(val).strip().isdigit():
-                ids.append((client, str(val)))
-        if len(ids) < 2:
+    def add(self, media_type: str, **ids):
+        """ids: mapping of client_type -> raw id (mal=..., anilist=..., ...)."""
+        found = []
+        for client, val in ids.items():
+            if val is None:
+                continue
+            val = str(val).strip()
+            if not val or not val.isdigit():
+                continue
+            if client not in CLIENT_ORDER:
+                continue
+            found.append((client, val))
+        if len(found) < 2:
             return  # nothing to merge
-        key = build_map_key(media_type, mal, anilist, simkl)
+        key = build_map_key(media_type, ids)
         if not key:
             return
-        for client, i in ids:
+        for client, i in found:
             if not VALID_ID.match(i):
                 continue
             claim = (client, i)
@@ -94,18 +108,47 @@ class Mapper:
         )
 
 
-def load_fribb():
-    print(f"⬇️  Downloading {FRIBB_URL} ...", flush=True)
-    req = urllib.request.Request(FRIBB_URL, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=120) as r:
+def load_json_url(url: str, label: str):
+    print(f"⬇️  Downloading {label} ({url}) ...", flush=True)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=180) as r:
         data = json.loads(r.read().decode("utf-8"))
-    print(f"   {len(data)} anime entries", flush=True)
+    print(f"   {len(data)} {label} entries", flush=True)
     return data
 
 
+def load_fribb():
+    return load_json_url(FRIBB_URL, "anime")
+
+
 def seed_anime(mapper: Mapper):
+    # Fribb rows carry anilist/mal/simkl/kitsu (+ imdb/tvdb/tmdb, which are
+    # not commentum client types and are skipped by Mapper.add).
     for row in load_fribb():
-        mapper.add("anime", mal=row.get("mal_id"), anilist=row.get("anilist_id"), simkl=row.get("simkl_id"))
+        mapper.add(
+            "anime",
+            mal=row.get("mal_id"),
+            anilist=row.get("anilist_id"),
+            simkl=row.get("simkl_id"),
+            kitsu=row.get("kitsu_id"),
+        )
+
+
+def seed_manga_dataset(mapper: Mapper):
+    """Manga mappings from the same dataset Dartotsu's IdMapper loads.
+
+    Covers mangabaka, anilist, mal, mangaupdates and kitsu in one shot —
+    no AniList crawl, no rate limits, ~570k rows.
+    """
+    for row in load_json_url(MANGA_DATASET_URL, "manga"):
+        mapper.add(
+            "manga",
+            mangabaka=row.get("mangabaka_id"),
+            anilist=row.get("anilist_id"),
+            mal=row.get("mal_id"),
+            mangaupdates=row.get("mangaupdates_id"),
+            kitsu=row.get("kitsu_id"),
+        )
 
 
 def seed_manga(mapper: Mapper, max_pages: int = 0):
@@ -191,7 +234,8 @@ def write_sql(mapper: Mapper, out_path: str):
 def main():
     args = sys.argv[1:]
     do_anime = "--no-anime" not in args
-    do_manga = "--manga" in args
+    do_manga_dataset = "--no-manga-dataset" not in args
+    do_manga = "--manga" in args  # optional AniList crawl (slow, rate limited)
     max_pages = 0
     if "--manga-pages" in args:
         max_pages = int(args[args.index("--manga-pages") + 1])
@@ -204,6 +248,9 @@ def main():
     if do_anime:
         seed_anime(mapper)
         print(f"anime: {mapper.stats()}", flush=True)
+    if do_manga_dataset:
+        seed_manga_dataset(mapper)
+        print(f"anime+manga dataset: {mapper.stats()}", flush=True)
     if do_manga:
         seed_manga(mapper, max_pages)
         print(f"anime+manga: {mapper.stats()}", flush=True)

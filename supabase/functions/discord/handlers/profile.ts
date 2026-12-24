@@ -1,5 +1,6 @@
 import { createErrorResponse, createEmbedResponse, createDiscordResponse } from '../utils.ts'
 import { canModerate } from '../../shared/auth.ts'
+import { linkedClientColumns } from '../../shared/clientAuth.ts'
 
 // Rich read-only views and staff tools:
 //   /user /comment /stats /queue /modlog /note /bans /leaderboard /mypoints
@@ -24,7 +25,7 @@ const normClient = (c: string) => {
   return v === 'myanimelist' ? 'mal' : v
 }
 const aliases = (c: string) => (normClient(c) === 'mal' ? ['mal', 'myanimelist'] : [normClient(c)])
-const platformLabel = (c: string) => ({ anilist: 'AniList', mal: 'MAL', myanimelist: 'MAL', simkl: 'SIMKL' } as any)[String(c).toLowerCase()] || String(c || '?')
+const platformLabel = (c: string) => ({ anilist: 'AniList', mal: 'MAL', myanimelist: 'MAL', simkl: 'SIMKL', trakt: 'Trakt', mangabaka: 'MangaBaka', mangaupdates: 'MangaUpdates', kitsu: 'Kitsu' } as any)[String(c).toLowerCase()] || String(c || '?')
 const when = (d: any) => {
   if (!d) return 'never'
   const t = new Date(d).getTime()
@@ -238,8 +239,11 @@ export async function handleUserCommand(supabase: any, options: any[], userRole:
         fields.push(f(`${platformLabel(r.commentum_client_type)} account`, `\`${r.commentum_user_id}\` · ${r.commentum_username}`, false))
       }
       const link = (label: string, id: string, name: string) => id ? f(label, `\`${id}\` · ${name || '?'}`) : null
-      const l = rows.find((r) => r.linked_anilist_id || r.linked_mal_id || r.linked_simkl_id) || rows[0]
-      for (const x of [link('Linked AniList', l.linked_anilist_id, l.linked_anilist_username), link('Linked MAL', l.linked_mal_id, l.linked_mal_username), link('Linked SIMKL', l.linked_simkl_id, l.linked_simkl_username)]) if (x) fields.push(x)
+      const l = rows.find((r) => Object.values(linkedClientColumns).some((c) => r[c.id])) || rows[0]
+      for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+        const x = link(`Linked ${platformLabel(provider)}`, l[cols.id], l[cols.username])
+        if (x) fields.push(x)
+      }
       const { data: dan } = await supabase.from('dantotsu_id_mappings').select('dantotsu_comment_id').limit(1)
       if (dan !== null) fields.push(f('Dantotsu sync', 'Mappings table available. See `/sync_status`.', false))
     }
@@ -377,7 +381,8 @@ export async function handleStatsCommand(supabase: any, userRole: string, option
       cTotal, cDeleted, cPinned, cLocked, c24, c7, c30, pending,
       uTotal, bans, shadows, mutes,
       rUser, rMod, rAdmin, rSuper, rApp, rOwner,
-      pAni, pMal, pSimkl, discordActive, servers, cfg,
+      pAni, pMal, pSimkl, pTrakt, pMangaBaka, pMangaUpdates, pKitsu,
+      discordActive, servers, cfg,
     ] = await Promise.all([
       count(head('comments')),
       count(head('comments').eq('deleted', true)),
@@ -400,6 +405,10 @@ export async function handleStatsCommand(supabase: any, userRole: string, option
       count(head('commentum_users').eq('commentum_client_type', 'anilist')),
       count(head('commentum_users').in('commentum_client_type', ['mal', 'myanimelist'])),
       count(head('commentum_users').eq('commentum_client_type', 'simkl')),
+      count(head('commentum_users').eq('commentum_client_type', 'trakt')),
+      count(head('commentum_users').eq('commentum_client_type', 'mangabaka')),
+      count(head('commentum_users').eq('commentum_client_type', 'mangaupdates')),
+      count(head('commentum_users').eq('commentum_client_type', 'kitsu')),
       count(head('discord_users').eq('is_active', true)),
       count(head('server_configs').eq('is_active', true)),
       supabase.from('config').select('key, value').in('key', ['system_enabled', 'voting_enabled', 'reporting_enabled', 'discord_notifications_enabled', 'points_enabled']),
@@ -421,7 +430,7 @@ export async function handleStatsCommand(supabase: any, userRole: string, option
       f('Engagement', `▲ ${fmt(up)}  ▼ ${fmt(down)}`),
       f('Reports', `${fmt(reps)} total · ${fmt(pending)} pending`),
       f('Pinned / Locked', `${fmt(cPinned)} / ${fmt(cLocked)}`),
-      f('Users', `${fmt(uTotal)} total · AniList ${fmt(pAni)} · MAL ${fmt(pMal)} · SIMKL ${fmt(pSimkl)}`, false),
+      f('Users', `${fmt(uTotal)} total · AniList ${fmt(pAni)} · MAL ${fmt(pMal)} · SIMKL ${fmt(pSimkl)} · Trakt ${fmt(pTrakt)} · MangaBaka ${fmt(pMangaBaka)} · MU ${fmt(pMangaUpdates)} · Kitsu ${fmt(pKitsu)}`, false),
       f('Staff', `Mods ${rMod} · Admins ${rAdmin} · Super ${rSuper} · App owners ${rApp} · Owners ${rOwner}`, false),
       f('Discord', `${fmt(discordActive)} registered · ${servers} servers`),
       f('Top commenters', (top || []).map((u: any, i: number) => `${i + 1}. ${u.commentum_username} (${platformLabel(u.commentum_client_type)}) — ${fmt(u.commentum_user_comment_count)}`).join('\n') || 'n/a', false),

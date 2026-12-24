@@ -2,7 +2,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7/denonext/supabase-js.mjs'
 import { validateUserInfo, validateMediaInfo, UserInfo, MediaInfo } from '../shared/clientAPIs.ts'
 import { verifyAdminAccess, getUserRole, getDisplayRole } from '../shared/auth.ts'
-import { verifyClientToken } from '../shared/clientAuth.ts'
+import { verifyClientToken, linkedClientColumns } from '../shared/clientAuth.ts'
 import { queueDiscordNotification } from '../shared/discordNotifications.ts'
 import { queueFcmNotification } from '../shared/fcmNotifications.ts'
 import { parseMentions } from '../shared/mentionUtils.ts'
@@ -666,7 +666,7 @@ async function handleCreateComment(supabase: any, params: any) {
     const { data: recentCommenters } = await supabase
       .from('comments')
       .select('user_id')
-      .eq('client_type', comment.comment_type)
+      .eq('client_type', comment.client_type)
       .eq('media_id', comment.media_id)
       .neq('user_id', userInfo.user_id)
       .eq('deleted', false)
@@ -714,12 +714,25 @@ async function handleCreateComment(supabase: any, params: any) {
     if (mentionedUsernames.length > 0) {
       const usernameFilters = mentionedUsernames.map(u => `commentum_username.ilike.%${u}%`).join(',')
       console.log(`[MENTIONS] Querying users with filter: ${usernameFilters}`)
-      const { data: mentionedUsers, error: mentionError } = await supabase
+      // A mention lands for anyone whose *primary* account is this client type
+      // OR who has this client type linked to their primary account — the
+      // thread lives under one client_type but identities span services.
+      const mentionClient = (comment.client_type || '').toLowerCase() === 'myanimelist'
+        ? 'mal'
+        : (comment.client_type || '').toLowerCase()
+      const mentionLinkCol = linkedClientColumns[mentionClient]?.id
+      const mentionSelect = mentionLinkCol
+        ? `commentum_user_id, commentum_client_type, ${mentionLinkCol}`
+        : 'commentum_user_id, commentum_client_type'
+      const { data: mentionCandidates, error: mentionError } = await supabase
         .from('commentum_users')
-        .select('commentum_user_id, commentum_client_type')
-        .eq('commentum_client_type', comment.client_type)
+        .select(mentionSelect)
         .or(usernameFilters)
-        .limit(20)
+        .limit(50)
+      const mentionedUsers = (mentionCandidates || []).filter((u: any) =>
+        u.commentum_client_type === mentionClient ||
+        (mentionLinkCol && u[mentionLinkCol] != null)
+      ).slice(0, 20)
 
       if (mentionError) {
         console.error(`[MENTIONS] DB error finding mentioned users:`, mentionError)
@@ -803,7 +816,7 @@ async function handleCreateComment(supabase: any, params: any) {
           const parsed = parseInt(String(media_id), 10)
           if (!isNaN(parsed)) targetMediaId = parsed
         } else {
-          targetMediaId = await resolveAnilistMediaId(supabase, client_type, media_id, mediaInfo?.type)
+          targetMediaId = await resolveAnilistMediaId(supabase, client_type, media_id, mediaInfo?.type, mediaInfo?.title)
         }
         if (!targetMediaId) {
           console.warn(`[DantotsuSync] Skipped comment ${comment.id}: could not resolve AniList media ID for ${client_type} ${media_id}`)
