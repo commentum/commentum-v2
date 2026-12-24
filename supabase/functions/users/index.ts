@@ -1151,16 +1151,20 @@ async function handleRoleChange(supabase: any, params: any) {
   }
 
   // Update commentum_users table (updated_at is the real column;
-  // commentum_updated_at does not exist and would fail the update)
+  // commentum_updated_at does not exist and would fail the update).
+  // The role is unified across the whole linked set: rows whose
+  // commentum_user_id is the target id or one of its linked ids.
+  const roleIds = await getUnifiedRoleIds(supabase, target_user_id)
   await supabase.from('commentum_users').update({
     commentum_user_role: requestedRole,
     updated_at: new Date().toISOString()
-  }).eq('commentum_user_id', String(target_user_id))
+  }).in('commentum_user_id', roleIds)
 
-  // Update all existing comments for this user so their badge reflects the role immediately
+  // Update all existing comments for this user (and linked accounts) so
+  // their badge reflects the role immediately
   await supabase.from('comments').update({
     user_role: requestedRole
-  }).eq('user_id', String(target_user_id))
+  }).in('user_id', roleIds)
 
   return new Response(
     JSON.stringify({
@@ -1171,6 +1175,27 @@ async function handleRoleChange(supabase: any, params: any) {
     }),
     { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
   )
+}
+
+/**
+ * Unified id set for a user: the given id plus the linked ids of the
+ * master rows (rows whose commentum_user_id = id).
+ */
+async function getUnifiedRoleIds(supabase: any, targetUserId: string): Promise<string[]> {
+  const ids = new Set<string>([String(targetUserId)])
+  try {
+    const { data: masterRows } = await supabase
+      .from('commentum_users')
+      .select('linked_anilist_id, linked_mal_id, linked_simkl_id, linked_trakt_id, linked_mangabaka_id, linked_mangaupdates_id, linked_kitsu_id')
+      .eq('commentum_user_id', String(targetUserId))
+    for (const r of (masterRows || [])) {
+      for (const k of ['linked_anilist_id', 'linked_mal_id', 'linked_simkl_id', 'linked_trakt_id', 'linked_mangabaka_id', 'linked_mangaupdates_id', 'linked_kitsu_id']) {
+        const v = r?.[k]
+        if (v) ids.add(String(v))
+      }
+    }
+  } catch { /* best effort */ }
+  return Array.from(ids)
 }
 
 /**

@@ -63,53 +63,71 @@ export async function getUserRole(supabase: any, userId: string) {
   try {
     const userIdStr = String(userId)
 
-    // 1. Table first: highest role across all client rows for this user.
-    try {
+    // 1. Unified id set: the user id plus the linked ids of the master
+    //    rows (rows whose commentum_user_id = userId). Linked accounts
+    //    have their own user ids, so the set is found via the
+    //    linked_*_id columns of the master rows.
+    const masterRows = await supabase
+      .from('commentum_users')
+      .select('linked_anilist_id, linked_mal_id, linked_simkl_id, linked_trakt_id, linked_mangabaka_id, linked_mangaupdates_id, linked_kitsu_id')
+      .eq('commentum_user_id', userIdStr)
+
+    const ids = new Set<string>([userIdStr])
+    for (const r of (masterRows || [])) {
+      for (const k of ['linked_anilist_id', 'linked_mal_id', 'linked_simkl_id', 'linked_trakt_id', 'linked_mangabaka_id', 'linked_mangaupdates_id', 'linked_kitsu_id']) {
+        const v = r?.[k]
+        if (v) ids.add(String(v))
+      }
+    }
+
+    // 2. Table first: highest role across all rows with those ids.
+    if (ids.size > 0) {
       const { data: rows } = await supabase
         .from('commentum_users')
         .select('commentum_user_role')
-        .eq('commentum_user_id', userIdStr)
+        .in('commentum_user_id', Array.from(ids))
 
       let tableRole = 'user'
       for (const r of (rows || [])) {
         const v = (r?.commentum_user_role || 'user').toString().toLowerCase()
-        if (ROLE_ORDER.includes(v)) {
-          tableRole = highestRole(tableRole, v)
+        if (ROLE_ORDER.includes(v) && highestRole(tableRole, v) === v) {
+          tableRole = v
         }
       }
       if (tableRole !== 'user') {
         return tableRole
       }
-    } catch {
-      // Fall through to config on table errors.
     }
-    // 2. Config fallback (kept dual-maintained by all role writers).
-    // Get all role configs in ONE query (cached)
+
+    // 3. Config fallback: check every id in the set.
     const roles = await getConfigs(supabase, ['owner_users', 'app_owner_users', 'super_admin_users', 'admin_users', 'moderator_users'])
 
-    // NOTE: userIdStr is already declared above (line ~64) for the
-    // table-first lookup — a second declaration here was a duplicate
-    // identifier that made every edge worker fail to boot with
-    // "Identifier 'userIdStr' has already been declared" (all 500s).
-    const userIdNum = parseInt(userId)
+    for (const id of ids) {
+      if (roles.owner_users?.includes(id) || roles.owner_users?.includes(parseInt(id))) {
+        return 'owner'
+      }
+    }
+    for (const id of ids) {
+      if (roles.app_owner_users?.includes(id) || roles.app_owner_users?.includes(parseInt(id))) {
+        return 'app_owner'
+      }
+    }
+    for (const id of ids) {
+      if (roles.super_admin_users?.includes(id) || roles.super_admin_users?.includes(parseInt(id))) {
+        return 'super_admin'
+      }
+    }
+    for (const id of ids) {
+      if (roles.admin_users?.includes(id) || roles.admin_users?.includes(parseInt(id))) {
+        return 'admin'
+      }
+    }
+    for (const id of ids) {
+      if (roles.moderator_users?.includes(id) || roles.moderator_users?.includes(parseInt(id))) {
+        return 'moderator'
+      }
+    }
 
-    // Check roles in order of hierarchy
-    if (roles.owner_users?.includes(userIdStr) || roles.owner_users?.includes(userIdNum)) {
-      return 'owner'
-    }
-    if (roles.app_owner_users?.includes(userIdStr) || roles.app_owner_users?.includes(userIdNum)) {
-      return 'app_owner'
-    }
-    if (roles.super_admin_users?.includes(userIdStr) || roles.super_admin_users?.includes(userIdNum)) {
-      return 'super_admin'
-    }
-    if (roles.admin_users?.includes(userIdStr) || roles.admin_users?.includes(userIdNum)) {
-      return 'admin'
-    }
-    if (roles.moderator_users?.includes(userIdStr) || roles.moderator_users?.includes(userIdNum)) {
-      return 'moderator'
-    }
-    
     return 'user'
   } catch (error) {
     console.error('Get user role error:', error)
