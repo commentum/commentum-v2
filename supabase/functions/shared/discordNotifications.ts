@@ -1,5 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.7/denonext/supabase-js.mjs'
 import { getLanguageName } from './translate.ts'
+import { linkedClientColumns, normalizeClientType } from './clientAuth.ts'
 
 function normalizeNotificationTag(raw: any): string {
   if (raw === undefined || raw === null) return ''
@@ -53,6 +54,9 @@ export interface DiscordNotificationData {
     id: string;
     username?: string;
     avatar?: string;
+    role?: string;
+    discord_id?: string;
+    linked_accounts?: Record<string, { id: string; username: string | null }>;
     banned?: boolean;
     banned_by?: string;
     banned_by_username?: string;
@@ -542,6 +546,90 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
           }
         }
       }
+      // Resolve the author's unified commentum_users row (primary or any linked
+      // provider) so notifications can show role, linked accounts and the
+      // Discord mention. Each service has its own user id, so this walks the
+      // linked_*_id columns instead of assuming a shared user id.
+      const authorId = String(data.comment?.user_id || data.user?.id || '')
+      const authorClient = normalizeClientType(data.comment?.client_type || data.media?.client_type || '')
+      if (authorId) {
+        const unifiedSelect = [
+          'commentum_user_id', 'commentum_client_type', 'commentum_username',
+          'commentum_user_avatar', 'commentum_user_role', 'commentum_user_notes',
+          'commentum_user_banned', 'commentum_user_muted_until', 'commentum_user_warnings',
+          ...Object.values(linkedClientColumns).flatMap((c) => [c.id, c.username]),
+        ].join(', ')
+        const conditions: string[] = []
+        if (authorClient && authorClient !== 'unknown') {
+          conditions.push(`and(commentum_client_type.eq.${authorClient},commentum_user_id.eq.${authorId})`)
+        }
+        for (const cols of Object.values(linkedClientColumns)) {
+          conditions.push(`${cols.id}.eq.${authorId}`)
+        }
+        const { data: unified } = await supabase
+          .from('commentum_users')
+          .select(unifiedSelect)
+          .or(conditions.join(','))
+          .limit(1)
+          .maybeSingle()
+
+        const authorIdentity: {
+          role?: string;
+          discord_id?: string;
+          linked_accounts?: Record<string, { id: string; username: string | null }>;
+        } = {}
+
+        if (unified) {
+          authorIdentity.role = unified.commentum_user_role || undefined
+          // Status fields feed the existing moderation buttons when data.user
+          // refers to the author (not the voter/reporter).
+          if (data.user?.id === authorId) {
+            data.user.username = data.user.username || unified.commentum_username || undefined
+            data.user.avatar = data.user.avatar || unified.commentum_user_avatar || undefined
+            data.user.notes = data.user.notes || unified.commentum_user_notes || undefined
+            if (data.user.banned === undefined && unified.commentum_user_banned !== undefined) {
+              data.user.banned = unified.commentum_user_banned
+            }
+            if (data.user.muted_until === undefined && unified.commentum_user_muted_until !== undefined) {
+              data.user.muted_until = unified.commentum_user_muted_until
+            }
+            if (data.user.warnings === undefined && unified.commentum_user_warnings !== undefined) {
+              data.user.warnings = unified.commentum_user_warnings
+            }
+          }
+
+          const linkedAccounts: Record<string, { id: string; username: string | null }> = {}
+          for (const [provider, cols] of Object.entries(linkedClientColumns)) {
+            const linkedId = unified[cols.id]
+            if (linkedId) {
+              linkedAccounts[provider] = {
+                id: String(linkedId),
+                username: unified[cols.username] ?? null,
+              }
+            }
+          }
+          if (Object.keys(linkedAccounts).length > 0) {
+            authorIdentity.linked_accounts = linkedAccounts
+            authorIdentity.discord_id = linkedAccounts.discord?.id
+          }
+        }
+
+        // Fall back to bot registration (discord_users) if no linked Discord id
+        if (!authorIdentity.discord_id) {
+          const { data: registration } = await supabase
+            .from('discord_users')
+            .select('discord_user_id')
+            .eq('platform_user_id', authorId)
+            .eq('is_active', true)
+            .maybeSingle()
+          if (registration?.discord_user_id) {
+            authorIdentity.discord_id = String(registration.discord_user_id)
+          }
+        }
+
+        ;(data as any)._authorIdentity = authorIdentity
+      }
+
       // Enrich Dantotsu sync status if comment ID is available and status not yet set
       if (!data.dantotsuSync && data.comment?.id) {
         const { data: danMap } = await supabase
@@ -645,7 +733,7 @@ async function sendDiscordNotificationInternal(supabase: any, data: DiscordNotif
       await supabase
         .from('discord_notifications')
         .update({
-          delivery_status: failedSends.length === 0 ? 'sent' : 'partial',
+          delivery_status: failedSends.length === 0 ? 'sent' : 'failed',
           delivery_error: failedSends.length > 0 ? JSON.stringify(failedSends.map(f => f.error)) : null,
           delivered_at: failedSends.length === 0 ? new Date().toISOString() : null
         })
@@ -859,6 +947,25 @@ function buildNotificationContent(data: DiscordNotificationData): ContainerCompo
   const announcementTitle = data.reason || 'No Title'
   const announcementContent = data.comment?.content || ''
 
+  // Unified author identity: role + linked accounts (no emojis in added lines)
+  const authorIdentity = (data as any)._authorIdentity || {}
+  const authorRole = authorIdentity.role || ''
+  const authorLabel = `${authorName}  \`${authorId}\`${authorRole ? `  [${authorRole}]` : ''}`
+  const linkedAccounts = authorIdentity.linked_accounts || {}
+  const linkedParts: string[] = []
+  const discordId = authorIdentity.discord_id || linkedAccounts.discord?.id
+  if (discordId) linkedParts.push(`Discord <@${discordId}>`)
+  for (const [provider, acc] of Object.entries(linkedAccounts)) {
+    if (provider === 'discord') continue
+    const label = provider.charAt(0).toUpperCase() + provider.slice(1)
+    linkedParts.push(`${label}${acc.username ? ` \`${acc.username}\`` : ''}`)
+  }
+  const linkedLine = linkedParts.length > 0
+    ? `Linked: ${linkedParts.slice(0, 6).join(' · ')}`
+    : ''
+  const authorLine = `Author: ${authorLabel}${linkedLine ? `\n${linkedLine}` : ''}`
+  const userLine = `User: ${authorLabel}${linkedLine ? `\n${linkedLine}` : ''}`
+
   // Build content based on event type
   switch (data.type) {
 
@@ -870,7 +977,7 @@ function buildNotificationContent(data: DiscordNotificationData): ContainerCompo
       accentColor = 0x2ECC71 // Green
       content = `🆕  **New Comment**
 
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -881,7 +988,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Content (${getLanguag
       accentColor = 0x9B59B6 // Purple
       content = `✏️  **Comment Edited**
 
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -899,7 +1006,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Updated Content (${ge
       content = `🗑️  **Comment Deleted**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -914,7 +1021,7 @@ ${section('Reason', reason || 'No reason specified')}`
       content = `📌  **Comment Pinned**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -926,7 +1033,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
       content = `📍  **Comment Unpinned**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -938,7 +1045,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
       content = `🔒  **Thread Locked**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -950,7 +1057,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
       content = `🔓  **Thread Unlocked**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
@@ -1016,7 +1123,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
       content = `⚠️  **Warning Issued**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 Comment ID: \`${warnCommentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${warnMediaLine}
 
@@ -1036,7 +1143,7 @@ ${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''
       content = `🔇  **User Muted**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 Duration: ${duration}
 
 ${muteCommentBlock}${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''}`
@@ -1049,7 +1156,7 @@ ${muteCommentBlock}${section('Reason', reason)}${notes ? `\n\n${section('User No
       content = `✅  **Warning Removed**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 
 ${section('Reason', reason)}${unwarnNotes ? `\n\n${section('User Notes', unwarnNotes)}` : ''}`
       break
@@ -1060,7 +1167,7 @@ ${section('Reason', reason)}${unwarnNotes ? `\n\n${section('User Notes', unwarnN
       content = `🔊  **User Unmuted**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\``
+${userLine}`
       break
 
     case 'user_unshadow_banned':
@@ -1068,7 +1175,7 @@ User: ${authorName}  \`${authorId}\``
       content = `🌟  **Shadow Ban Removed**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 
 ${section('Reason', reason)}`
       break
@@ -1083,7 +1190,7 @@ ${section('Reason', reason)}`
       content = `⛔  **User Banned**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 Duration: ${duration}
 
 ${banCommentBlock}${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''}`
@@ -1095,7 +1202,7 @@ ${banCommentBlock}${section('Reason', reason)}${notes ? `\n\n${section('User Not
       content = `♻️  **User Unbanned**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\``
+${userLine}`
       break
 
     case 'user_shadow_banned':
@@ -1103,7 +1210,7 @@ User: ${authorName}  \`${authorId}\``
       content = `👻  **User Shadow Banned**
 
 Actor: ${moderatorName}  \`${moderatorId}\`
-User: ${authorName}  \`${authorId}\`
+${userLine}
 
 ${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''}`
       break
@@ -1117,7 +1224,7 @@ ${section('Reason', reason)}${notes ? `\n\n${section('User Notes', notes)}` : ''
       content = `👍  **Vote Cast**
 
 Voter: ${voterName}  \`${voterId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}Vote: ${voteType}
 ${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
@@ -1130,7 +1237,7 @@ ${section(originalLanguage && originalLanguage !== 'en' ? `Comment (${getLanguag
       content = `➖  **Vote Removed**
 
 Voter: ${voterName}  \`${voterId}\`
-Author: ${authorName}  \`${authorId}\`
+${authorLine}
 Comment ID: \`${commentId}\`
 ${tagLine}${dantotsuLine ? `${dantotsuLine}\n` : ''}Media: ${mediaLine}
 
