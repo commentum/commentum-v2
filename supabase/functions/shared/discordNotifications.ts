@@ -342,7 +342,9 @@ async function sendComponentsV2Message(
 ): Promise<{ success: boolean; messageId?: string; error?: string }> {
   const body = {
     flags: IS_COMPONENTS_V2,
-    components
+    components,
+    // Render <@id> as a clickable profile mention without pinging the user
+    allowed_mentions: { parse: [] }
   }
   
   const result = await discordBotApi(
