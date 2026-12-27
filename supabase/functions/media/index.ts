@@ -35,6 +35,11 @@ serve(async (req) => {
     const page = pageParam ? parseInt(pageParam) : null
     const limit = limitParam ? parseInt(limitParam) : null
     const sort = url.searchParams.get('sort') || 'newest'
+    const tagParam = url.searchParams.get('tag')
+    const filterTag =
+      tagParam && tagParam !== 'all' && Number.isFinite(Number(tagParam))
+        ? Number(tagParam)
+        : null
 
     // Validate required parameters
     if (!media_id || !client_type) {
@@ -166,6 +171,10 @@ serve(async (req) => {
 
     // Only paginate if the caller explicitly asked for page/limit.
     // Omitting both returns everything (capped by Supabase's db-max-rows setting).
+    if (filterTag !== null) {
+      commentsQuery = commentsQuery.eq('tag', filterTag)
+    }
+
     const noPagination = page === null || limit === null
 
     if (!noPagination) {
@@ -236,7 +245,7 @@ serve(async (req) => {
       }))
     }
 
-    const FIELDS_TO_STRIP = ['ip_address', 'user_agent']
+    const FIELDS_TO_STRIP = ['ip_address', 'user_agent', 'tag']
 
     // Global decorations kill-switch (Discord /config decorations_enabled).
     // When off, no avatar_decoration leaves this endpoint for anyone.
@@ -290,12 +299,16 @@ serve(async (req) => {
     })
 
     // Get total count (exclude deleted for count) — honors the merge filter
-    const { count } = await applyMediaFilter(
+    let countQuery = applyMediaFilter(
       supabase
         .from('comments')
         .select('*', { count: 'exact', head: true })
         .eq('deleted', false)
     )
+    if (filterTag !== null) {
+      countQuery = countQuery.eq('tag', filterTag)
+    }
+    const { count } = await countQuery
 
     // Build nested structure
     const nestedComments = buildNestedStructure(sanitizedComments)
