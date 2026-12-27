@@ -256,12 +256,12 @@ async function handleGetUserPoints(supabase: any, params: any) {
  * Returns top users ranked by real points.
  */
 async function handleGetLeaderboard(supabase: any, params: any) {
-  const { page = 1, limit = 50 } = params
+  const { client_type, page = 1, limit = 50 } = params
 
-  // Always return global leaderboard (points are unified across linked accounts)
+  // Global leaderboard (no filter). client_type is used as preferred display identity.
   const { data, error } = await supabase
     .rpc('get_points_leaderboard', {
-      p_client_type: null,
+      p_client_type: client_type || null,
       p_page: page,
       p_limit: limit
     })
