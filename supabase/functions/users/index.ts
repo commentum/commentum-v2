@@ -1239,6 +1239,63 @@ function formatLinkedAccounts(user: any) {
   return out;
 }
 
+async function refreshUserProfileFromVerified(supabase: any, user: any, verifiedUser: any, clientType: string) {
+  if (!user || !verifiedUser) return user;
+  const normClient = _normClient(clientType);
+  const updates: Record<string, any> = {};
+
+  const isPrimary = _normClient(user.commentum_client_type) === normClient && String(user.commentum_user_id) === String(verifiedUser.provider_user_id);
+
+  // Update primary row's own profile when this token belongs to primary identity
+  if (isPrimary) {
+    if (verifiedUser.username && verifiedUser.username !== user.commentum_username) updates.commentum_username = verifiedUser.username;
+    if (verifiedUser.avatar_url !== undefined && verifiedUser.avatar_url !== user.commentum_user_avatar) updates.commentum_user_avatar = verifiedUser.avatar_url;
+  } else {
+    // Token belongs to a linked account identity; keep linked_*_username fresh
+    const cols = linkedClientColumns[normClient];
+    if (cols) {
+      const linkedIdMatches = String(user[cols.id] || '') === String(verifiedUser.provider_user_id);
+      if (linkedIdMatches && verifiedUser.username && verifiedUser.username !== user[cols.username]) {
+        updates[cols.username] = verifiedUser.username;
+      }
+    }
+  }
+
+  // Also refresh the provider's own commentum_users row (if it exists separately)
+  try {
+    const { data: providerRow } = await supabase
+      .from('commentum_users')
+      .select('id, commentum_username, commentum_user_avatar')
+      .or(`and(commentum_client_type.eq.${clientType},commentum_user_id.eq.${verifiedUser.provider_user_id}),and(commentum_client_type.eq.${normClient},commentum_user_id.eq.${verifiedUser.provider_user_id})`)
+      .maybeSingle();
+    if (providerRow) {
+      const rowUpdates: Record<string, any> = {};
+      if (verifiedUser.username && verifiedUser.username !== providerRow.commentum_username) rowUpdates.commentum_username = verifiedUser.username;
+      if (verifiedUser.avatar_url !== undefined && verifiedUser.avatar_url !== providerRow.commentum_user_avatar) rowUpdates.commentum_user_avatar = verifiedUser.avatar_url;
+      if (Object.keys(rowUpdates).length > 0) {
+        rowUpdates.updated_at = new Date().toISOString();
+        await supabase.from('commentum_users').update(rowUpdates).eq('id', providerRow.id);
+        if (providerRow.id === user.id) {
+          Object.assign(user, rowUpdates);
+        }
+      }
+    }
+  } catch (_e) { /* best effort */ }
+
+  if (Object.keys(updates).length > 0) {
+    updates.updated_at = new Date().toISOString();
+    const { data: updated } = await supabase
+      .from('commentum_users')
+      .update(updates)
+      .eq('id', user.id)
+      .select()
+      .single();
+    if (updated) return updated;
+    return { ...user, ...updates };
+  }
+  return user;
+}
+
 function _normClient(c: string) {
   return c?.toLowerCase() === 'myanimelist' ? 'mal' : (c || '').toLowerCase();
 }
@@ -1351,6 +1408,9 @@ async function handleGetProfile(supabase: any, params: any) {
       .select()
       .single();
     user = created;
+  } else {
+    // Keep profile fresh (username/avatar can change on provider side)
+    try { user = await refreshUserProfileFromVerified(supabase, user, verifiedUser, normClient); } catch (_e) { /* best effort */ }
   }
 
   // Merge customizations/wishlist across linked account rows so all stay in sync
@@ -1776,6 +1836,8 @@ async function handleLinkAccount(supabase: any, params: any) {
       .single();
     if (error) throw error;
     user = created;
+  } else {
+    try { user = await refreshUserProfileFromVerified(supabase, user, verifiedUser, normClient); } catch (_e) { /* best effort */ }
   }
 
   // Discord user session tokens are device/IP-bound: Discord often rejects
@@ -1829,6 +1891,11 @@ async function handleLinkAccount(supabase: any, params: any) {
       { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }
+
+  // Keep linked target profile fresh (even if already linked)
+  try {
+    await refreshUserProfileFromVerified(supabase, user, { provider_user_id: targetVerified.provider_user_id, username: targetVerified.username, avatar_url: targetVerified.avatar_url }, normTarget);
+  } catch (_e) { /* best effort */ }
 
   // Set the linked fields
   const updateFields: Record<string, any> = { updated_at: new Date().toISOString() };
