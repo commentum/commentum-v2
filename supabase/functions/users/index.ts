@@ -1251,7 +1251,7 @@ async function refreshUserProfileFromVerified(supabase: any, user: any, verified
     if (verifiedUser.username && verifiedUser.username !== user.commentum_username) updates.commentum_username = verifiedUser.username;
     if (verifiedUser.avatar_url !== undefined && verifiedUser.avatar_url !== user.commentum_user_avatar) updates.commentum_user_avatar = verifiedUser.avatar_url;
   } else {
-    // Token belongs to a linked account identity; keep linked_*_username fresh
+    // Token belongs to a linked account identity; keep linked_*_username fresh on master row
     const cols = linkedClientColumns[normClient];
     if (cols) {
       const linkedIdMatches = String(user[cols.id] || '') === String(verifiedUser.provider_user_id);
@@ -1265,7 +1265,7 @@ async function refreshUserProfileFromVerified(supabase: any, user: any, verified
   try {
     const { data: providerRow } = await supabase
       .from('commentum_users')
-      .select('id, commentum_username, commentum_user_avatar')
+      .select('id, commentum_username, commentum_user_avatar, commentum_client_type, commentum_user_id')
       .or(`and(commentum_client_type.eq.${clientType},commentum_user_id.eq.${verifiedUser.provider_user_id}),and(commentum_client_type.eq.${normClient},commentum_user_id.eq.${verifiedUser.provider_user_id})`)
       .maybeSingle();
     if (providerRow) {
@@ -1275,9 +1275,7 @@ async function refreshUserProfileFromVerified(supabase: any, user: any, verified
       if (Object.keys(rowUpdates).length > 0) {
         rowUpdates.updated_at = new Date().toISOString();
         await supabase.from('commentum_users').update(rowUpdates).eq('id', providerRow.id);
-        if (providerRow.id === user.id) {
-          Object.assign(user, rowUpdates);
-        }
+        if (providerRow.id === user.id) Object.assign(user, rowUpdates);
       }
     }
   } catch (_e) { /* best effort */ }
@@ -1290,9 +1288,18 @@ async function refreshUserProfileFromVerified(supabase: any, user: any, verified
       .eq('id', user.id)
       .select()
       .single();
-    if (updated) return updated;
-    return { ...user, ...updates };
+    if (updated) user = updated;
+    else user = { ...user, ...updates };
+
+    // Propagate linked_* field changes across all rows in the unified set
+    try {
+      const hasLinkedFieldChange = Object.keys(updates).some((k) => k.startsWith('linked_'));
+      if (hasLinkedFieldChange) {
+        user = await syncLinkedColumnsToUnifiedSet(supabase, user);
+      }
+    } catch (_e) { /* best effort */ }
   }
+
   return user;
 }
 
