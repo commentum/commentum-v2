@@ -1349,6 +1349,31 @@ async function getLinkedUserRows(supabase: any, user: any) {
   return rows;
 }
 
+async function syncLinkedRoles(supabase: any, user: any) {
+  const rows = await getLinkedUserRows(supabase, user);
+  if (rows.length <= 1) return user;
+  const ROLE_RANK: Record<string, number> = {
+    user: 0, member: 0, moderator: 1, admin: 2, super_admin: 3, app_owner: 4, owner: 5,
+  };
+  let best = String(user.commentum_user_role || 'user').toLowerCase();
+  for (const r of rows) {
+    const role = String(r?.commentum_user_role || 'user').toLowerCase();
+    if ((ROLE_RANK[role] ?? 0) > (ROLE_RANK[best] ?? 0)) best = role;
+  }
+  const idsToUpdate = rows.filter((r: any) => String(r?.commentum_user_role || 'user').toLowerCase() !== best).map((r: any) => r.id);
+  if (idsToUpdate.length > 0) {
+    await supabase.from('commentum_users').update({ commentum_user_role: best, updated_at: new Date().toISOString() }).in('id', idsToUpdate);
+  }
+  // Also keep comments' user_role in sync for the unified IDs
+  try {
+    const roleIds = [...new Set(rows.map((r: any) => String(r.commentum_user_id)).filter(Boolean))];
+    if (roleIds.length > 0) {
+      await supabase.from('comments').update({ user_role: best }).in('user_id', roleIds).neq('user_role', best);
+    }
+  } catch (_e) { /* best effort */ }
+  return { ...user, commentum_user_role: best };
+}
+
 async function syncLinkedCustomizations(supabase: any, user: any) {
   const rows = await getLinkedUserRows(supabase, user);
   if (rows.length <= 1) return user;
@@ -1422,6 +1447,8 @@ async function handleGetProfile(supabase: any, params: any) {
 
   // Merge customizations/wishlist across linked account rows so all stay in sync
   try { user = await syncLinkedCustomizations(supabase, user); } catch (_e) { /* best effort */ }
+  // Sync role across linked accounts (highest role wins)
+  try { user = await syncLinkedRoles(supabase, user); } catch (_e) { /* best effort */ }
 
   return new Response(
     JSON.stringify({
@@ -1926,6 +1953,8 @@ async function handleLinkAccount(supabase: any, params: any) {
 
   // Merge customizations/wishlist across both rows so linked accounts share the same data
   try { await syncLinkedCustomizations(supabase, updated); } catch (_e) {}
+  // Sync role across linked accounts (highest role wins)
+  try { updated = await syncLinkedRoles(supabase, updated); } catch (_e) {}
 
   return new Response(
     JSON.stringify({
