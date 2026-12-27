@@ -122,7 +122,7 @@ async function verifySimklToken(accessToken: string): Promise<VerifiedUser | nul
 // Provider verification functions mapping
 // Public OAuth client ids. Trakt/MangaBaka client ids are public by design (they
 // ship inside the AnymeX APK), so the env var only overrides them.
-const ANYMEX_TRAKT_CLIENT_ID = '5SD1KGak4s6KhwUGEoRUDeyD04xgC7xPAnlMOevxK-s';
+const ANYMEX_TRAKT_CLIENT_ID = 'IPSuTHAh8knD7I_6NxvMk38BNdju2COVwVXQRJmgNo0';
 const ANYMEX_MANGABAKA_CLIENT_ID = 'BGWEzEcjyTHJlHLpPOxcTnsFpIPvfehi';
 
 /**
